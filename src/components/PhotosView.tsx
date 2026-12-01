@@ -92,7 +92,7 @@ export const PhotosView: React.FC<PhotosViewProps> = ({
       setPreviewDataUrl('');
       setLabel('');
       setMsg(
-        `Encrypted photo uploaded. 1:1 screening status: ${res.matchResult} — ${res.matchReason}`
+        `Encrypted photo uploaded. automatic verification: ${res.matchResult} — ${res.matchReason}`
       );
       await loadPhotos();
       onRefreshDashboard();
@@ -134,7 +134,7 @@ export const PhotosView: React.FC<PhotosViewProps> = ({
             Encrypted Monitoring Photo Vault (1:1 Face Screening)
           </h2>
           <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 leading-relaxed">
-            Upload photos of yourself (or suspected impersonation candidates) up to 10 MB, stored encrypted locally with AES-256-GCM. When opted in below, Google Gemini runs advisory 1:1 visual similarity and editing/anomaly observations for human review. Dedicated DeepFace/ArcFace neural embeddings, forensic deepfake detectors, and automated open-web reverse-image uploads are not integrated here so private photographs never leave your encrypted vault unconsented.
+            Upload monitoring photographs to your encrypted vault. When your biometric enrollment is verified, the application can compare a photograph with your enrolled reference using local YuNet and SFace processing. Optional Google Gemini screening requires separate consent. A facial similarity result is not proof of identity or image misuse.
           </p>
         </div>
 
@@ -146,7 +146,7 @@ export const PhotosView: React.FC<PhotosViewProps> = ({
             className="mt-0.5 rounded border-slate-300"
           />
           <span>
-            <strong>Optional Third-Party Processing Disclosure:</strong> Enable sending uploaded photos and your enrollment selfie to the external Google Gemini API for 1:1 visual similarity screening. Leave unchecked to keep photos exclusively on this server for manual reviewer audit.
+            <strong>Optional Third-Party Processing Disclosure:</strong> Enable sending uploaded photos and your enrollment selfie to the external Google Gemini API for 1:1 visual similarity screening. Leave unchecked to avoid optional third-party Gemini processing. Local SFace screening does not require Gemini consent.
           </span>
         </label>
 
@@ -187,7 +187,7 @@ export const PhotosView: React.FC<PhotosViewProps> = ({
                 ? 'Encrypting...'
                 : user.aiBiometricConsent
                 ? 'Encrypt & Screen Photo'
-                : 'Encrypt & Queue Photo'}
+                : 'Encrypt & Process Photo'}
             </button>
           </div>
         </form>
@@ -202,7 +202,7 @@ export const PhotosView: React.FC<PhotosViewProps> = ({
             <span className="text-xs text-slate-600 dark:text-slate-400">
               {user.aiBiometricConsent
                 ? 'Ready to encrypt and compare against your enrolled selfie.'
-                : 'Ready to encrypt locally and queue for manual reviewer inspection.'}
+                : 'Ready for encrypted storage and available local biometric processing.'}
             </span>
           </div>
         )}
@@ -267,22 +267,28 @@ export const PhotosView: React.FC<PhotosViewProps> = ({
                       {p.match_confidence !== null && (
                         <>
                           <span aria-hidden="true">·</span>
-                          <span className="font-mono tabular-nums">
-                            {Math.round(p.match_confidence * 100)}%
+                          <span
+                            className="font-mono tabular-nums"
+                            title="Model similarity score, not an identity probability"
+                          >
+                            Similarity: {p.match_confidence.toFixed(3)}
                           </span>
                         </>
                       )}
                       <span aria-hidden="true">·</span>
-                      <span>Review: {p.status.replace('_', ' ')}</span>
+                      <span>
+                        Verification: {p.status === 'verified'
+                          ? 'Verified automatically'
+                          : p.status === 'rejected'
+                          ? 'Rejected (does not match your verified face)'
+                          : 'Inconclusive (will retry automatically)'}
+                      </span>
                     </div>
 
                     {p.match_reason && (
                       <p className="text-slate-600 dark:text-slate-300 leading-relaxed">
                         {p.match_reason}
                       </p>
-                    )}
-                    {p.reviewer_note && (
-                      <p className="text-slate-500">Reviewer note: {p.reviewer_note}</p>
                     )}
                   </div>
                   <div className="font-mono text-[11px] text-slate-400 tabular-nums pt-2 border-t border-slate-100 dark:border-slate-800">

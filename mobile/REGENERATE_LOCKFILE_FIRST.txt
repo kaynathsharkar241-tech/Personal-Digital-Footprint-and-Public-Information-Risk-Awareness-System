@@ -1,0 +1,7 @@
+NATIVE MOBILE DEPENDENCY NOTE
+=============================
+
+This project adds @capacitor/core, @capacitor/android, @capacitor/ios,
+@capacitor/cli, and the local @privacymonitor/native-biometric package.
+Run `npm install` once to regenerate package-lock.json before using `npm ci`.
+Do not run `npm ci` against the pre-native package lock.

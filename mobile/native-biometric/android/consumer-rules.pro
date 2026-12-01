@@ -1,0 +1,2 @@
+-keep class org.opencv.** { *; }
+-keep class org.privacymonitor.nativebiometric.** { *; }

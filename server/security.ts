@@ -5,10 +5,10 @@ import { getMasterKeyLength } from './crypto.ts';
 import { DB_PATH, db, utcNow } from './db.ts';
 
 export function getClientIp(req: Request): string {
-  const fwd = String(req.headers['x-forwarded-for'] || '')
-    .split(',')[0]
-    .trim();
-  return fwd || req.ip || req.socket.remoteAddress || 'unknown';
+  // Express resolves req.ip according to its configured
+  // trust proxy policy. Never read X-Forwarded-For directly
+  // because clients can supply spoofed forwarding headers.
+  return req.ip || req.socket.remoteAddress || 'unknown';
 }
 
 export function securityHeadersMiddleware(isProd: boolean) {
@@ -38,7 +38,8 @@ export function securityHeadersMiddleware(isProd: boolean) {
     ].join('; ');
     res.setHeader('Content-Security-Policy', csp);
 
-    const isHttps = isProd || req.secure || req.headers['x-forwarded-proto'] === 'https';
+    // Do not inspect untrusted forwarding headers directly.
+    const isHttps = isProd || req.secure;
     if (isHttps) {
       res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
     }
@@ -87,6 +88,33 @@ export function validateRuntimeConfiguration(opts: {
     errors.push(`Database readiness check failed: ${err instanceof Error ? err.message : String(err)}`);
   }
 
+  // Automatic biometric verification configuration.
+  // A published benchmark threshold is not deployment-specific validation.
+  const rawSfaceThreshold = process.env.SFACE_COSINE_THRESHOLD?.trim();
+  const sfaceThreshold = rawSfaceThreshold
+    ? Number(rawSfaceThreshold)
+    : NaN;
+
+  if (!rawSfaceThreshold) {
+    warnings.push(
+      'SFace threshold is not configured; automatic biometric verification will remain inconclusive.'
+    );
+  } else if (
+    !Number.isFinite(sfaceThreshold) ||
+    sfaceThreshold <= 0 ||
+    sfaceThreshold >= 1
+  ) {
+    errors.push(
+      'SFACE_COSINE_THRESHOLD must be a finite number greater than 0 and less than 1.'
+    );
+  }
+
+  if (opts.isProd && sfaceThreshold === 0.363) {
+    warnings.push(
+      'SFace uses the published OpenCV LFW threshold (0.363). This benchmark is not local biometric validation.'
+    );
+  }
+
   if (opts.isProd) {
     const distDir = opts.distDir ?? path.resolve(process.cwd(), 'dist');
     if (!fs.existsSync(path.join(distDir, 'index.html'))) {
@@ -95,11 +123,6 @@ export function validateRuntimeConfiguration(opts: {
     if (!process.env.APP_URL?.trim() && !process.env.PUBLIC_BASE_URL?.trim()) {
       warnings.push('APP_URL / PUBLIC_BASE_URL not set; WebAuthn RP ID falls back to request Host header.');
     }
-  }
-
-  const envReviewer = process.env.REVIEWER_PASSCODE?.trim();
-  if (envReviewer && envReviewer.length < 12) {
-    warnings.push('REVIEWER_PASSCODE environment variable is shorter than 12 characters.');
   }
 
   return {
@@ -247,10 +270,10 @@ export function resolveWebAuthnRP(req: Request): { rpID: string; expectedOrigins
   const origins = new Set<string>();
   const rpCandidates: string[] = [];
 
-  const forwardedHost = String(req.headers['x-forwarded-host'] || '')
-    .split(',')[0]
-    .trim();
-  const rawHost = forwardedHost || String(req.headers.host || '').trim();
+  // Use the request Host header rather than directly trusting
+  // client-supplied X-Forwarded-Host.
+  // Prefer the explicitly configured public URL above.
+  const rawHost = String(req.get('host') || '').trim();
   if (rawHost) {
     const hostname = rawHost.split(':')[0].toLowerCase();
     const validHostname =
@@ -260,8 +283,8 @@ export function resolveWebAuthnRP(req: Request): { rpID: string; expectedOrigins
         hostname
       );
     if (validHostname) {
+      // req.secure respects Express's configured trust-proxy policy.
       const proto =
-        String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim() === 'https' ||
         req.secure ||
         (hostname !== 'localhost' && hostname !== '127.0.0.1')
           ? 'https'

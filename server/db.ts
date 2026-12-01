@@ -80,9 +80,7 @@ db.exec(`
     mime TEXT NOT NULL DEFAULT 'image/jpeg',
     selfie_sha256 TEXT NOT NULL,
     consent_at TEXT NOT NULL,
-    status TEXT NOT NULL DEFAULT 'pending_review',
-    reviewed_at TEXT,
-    reviewer_note TEXT NOT NULL DEFAULT ''
+    status TEXT NOT NULL DEFAULT 'pending_biometric'
   );
 
   CREATE TABLE IF NOT EXISTS monitoring_photos (
@@ -94,15 +92,54 @@ db.exec(`
     mime TEXT NOT NULL DEFAULT 'image/jpeg',
     sha256 TEXT NOT NULL,
     label TEXT NOT NULL DEFAULT 'Uploaded Photo',
-    status TEXT NOT NULL DEFAULT 'pending_review',
-    reviewer_note TEXT NOT NULL DEFAULT '',
-    reviewed_at TEXT,
+    status TEXT NOT NULL DEFAULT 'inconclusive',
     match_result TEXT NOT NULL DEFAULT 'not_checked',
     match_reason TEXT,
     match_confidence REAL,
     matched_at TEXT,
     created_at TEXT NOT NULL
   );
+
+  CREATE TABLE IF NOT EXISTS identity_assets (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    asset_type TEXT NOT NULL CHECK (asset_type IN ('full_name','email','username','phone','domain','social_profile','other')),
+    value TEXT NOT NULL,
+    normalized_value TEXT NOT NULL,
+    authorized INTEGER NOT NULL DEFAULT 0 CHECK (authorized IN (0,1)),
+    authorization_at TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    UNIQUE(user_id, asset_type, normalized_value)
+  );
+
+  CREATE TABLE IF NOT EXISTS image_discovery_runs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    provider TEXT NOT NULL,
+    query TEXT NOT NULL,
+    status TEXT NOT NULL,
+    result_count INTEGER NOT NULL DEFAULT 0,
+    message TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS image_discovery_results (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    run_id INTEGER NOT NULL REFERENCES image_discovery_runs(id) ON DELETE CASCADE,
+    asset_id INTEGER REFERENCES identity_assets(id) ON DELETE SET NULL,
+    image_url TEXT NOT NULL,
+    source_url TEXT NOT NULL,
+    title TEXT NOT NULL DEFAULT '',
+    snippet TEXT NOT NULL DEFAULT '',
+    thumbnail_url TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    UNIQUE(user_id, image_url, source_url)
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_identity_assets_user ON identity_assets(user_id, created_at DESC);
+  CREATE INDEX IF NOT EXISTS idx_image_discovery_user ON image_discovery_results(user_id, created_at DESC);
 
   CREATE TABLE IF NOT EXISTS liveness_sessions (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -122,21 +159,6 @@ db.exec(`
     expires_at TEXT NOT NULL,
     status TEXT NOT NULL DEFAULT 'issued',
     completed_at TEXT
-  );
-
-  CREATE TABLE IF NOT EXISTS verification_review_events (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    session_id INTEGER NOT NULL REFERENCES liveness_sessions(id) ON DELETE CASCADE,
-    reviewer_id TEXT NOT NULL,
-    decision TEXT NOT NULL CHECK (decision IN ('needs_more_evidence', 'screening_accepted', 'screening_rejected')),
-    reason TEXT NOT NULL,
-    reviewed_at TEXT NOT NULL
-  );
-
-  CREATE TABLE IF NOT EXISTS reviewer_config (
-    id INTEGER PRIMARY KEY CHECK (id = 1),
-    passcode_hash TEXT NOT NULL,
-    claimed_at TEXT NOT NULL
   );
 
   CREATE TABLE IF NOT EXISTS monitors (
@@ -263,13 +285,6 @@ CREATE TABLE IF NOT EXISTS auth_rate_limits (
     last_attempt_at TEXT NOT NULL
   );
 
-  CREATE TABLE IF NOT EXISTS reviewer_sessions (
-    token_hash TEXT PRIMARY KEY,
-    expires_at TEXT NOT NULL,
-    created_at TEXT NOT NULL,
-    last_used_at TEXT NOT NULL
-  );
-
   CREATE TABLE IF NOT EXISTS finding_review_events (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     finding_id INTEGER NOT NULL REFERENCES findings(id) ON DELETE CASCADE,
@@ -305,6 +320,13 @@ function ensureColumn(table: string, column: string, definition: string) {
   const cols = db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>;
   if (!cols.some((c) => c.name === column)) {
     db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition};`);
+  }
+}
+
+function dropColumnIfExists(table: string, column: string) {
+  const cols = db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>;
+  if (cols.some((c) => c.name === column)) {
+    db.exec(`ALTER TABLE ${table} DROP COLUMN ${column};`);
   }
 }
 
@@ -349,6 +371,21 @@ if (findingCols.some((c) => c.name === 'is_synthetic')) {
   db.exec('DELETE FROM findings WHERE is_synthetic = 1;');
 }
 db.exec("DELETE FROM scans WHERE mode = 'synthetic';");
+
+// Remove legacy approval-workflow tables and columns from earlier database versions.
+db.exec('DROP TABLE IF EXISTS reviewer_sessions;');
+db.exec('DROP TABLE IF EXISTS reviewer_config;');
+db.exec('DROP TABLE IF EXISTS verification_review_events;');
+dropColumnIfExists('identity_enrollments', 'reviewed_at');
+dropColumnIfExists('identity_enrollments', 'reviewer_note');
+dropColumnIfExists('monitoring_photos', 'reviewer_note');
+dropColumnIfExists('monitoring_photos', 'reviewed_at');
+db.exec(
+  "UPDATE identity_enrollments SET status = 'pending_biometric' WHERE status IN ('pending_review', 'approved', 'rejected');"
+);
+db.exec(
+  "UPDATE monitoring_photos SET status = 'inconclusive' WHERE status IN ('pending_review', 'approved', 'rejected', 'screened');"
+);
 
 export function utcNow(): string {
   return new Date().toISOString().replace(/\.\d{3}Z$/, 'Z');

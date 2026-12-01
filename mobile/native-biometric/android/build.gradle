@@ -1,0 +1,24 @@
+apply plugin: 'com.android.library'
+
+android {
+    namespace "org.privacymonitor.nativebiometric"
+    compileSdkVersion rootProject.ext.compileSdkVersion
+
+    defaultConfig {
+        minSdkVersion rootProject.ext.minSdkVersion
+        targetSdkVersion rootProject.ext.targetSdkVersion
+        consumerProguardFiles 'consumer-rules.pro'
+    }
+
+    sourceSets {
+        main {
+            // Capacitor copies Vite public assets to app/src/main/assets/public.
+            // The ONNX models are read from that packaged web-asset directory.
+        }
+    }
+}
+
+dependencies {
+    implementation project(':capacitor-android')
+    implementation 'org.opencv:opencv:4.10.0'
+}

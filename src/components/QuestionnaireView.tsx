@@ -15,6 +15,7 @@ interface SearchLinkItem {
   term: string;
   googleUrl: string;
   duckDuckGoUrl: string;
+  platformUrls?: Array<{ platform: string; url: string }>;
 }
 
 interface QuestionnaireViewProps {
@@ -176,7 +177,7 @@ export const QuestionnaireView: React.FC<QuestionnaireViewProps> = ({ onScoreSav
           ) : (
             <div className="divide-y divide-slate-100 dark:divide-slate-800">
               {links.map((item) => (
-                <div key={item.term} className="py-3 flex items-center justify-between gap-3">
+                <div key={item.term} className="py-3 flex flex-wrap items-center justify-between gap-3">
                   <span className="font-mono text-xs text-slate-800 dark:text-slate-200 truncate">
                     &ldquo;{item.term}&rdquo;
                   </span>
@@ -200,6 +201,22 @@ export const QuestionnaireView: React.FC<QuestionnaireViewProps> = ({ onScoreSav
                       <ExternalLink className="w-3 h-3" />
                     </a>
                   </div>
+                  {item.platformUrls && item.platformUrls.length > 0 && (
+                    <div className="basis-full flex flex-wrap items-center gap-2 text-xs pt-1">
+                      {item.platformUrls.map((p) => (
+                        <a
+                          key={p.platform}
+                          href={p.url}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center gap-1 rounded border border-slate-200 dark:border-slate-700 px-2.5 py-1 hover:bg-slate-50 dark:hover:bg-slate-800"
+                        >
+                          {p.platform}
+                          <ExternalLink className="w-3 h-3" />
+                        </a>
+                      ))}
+                    </div>
+                  )}
                 </div>
               ))}
             </div>

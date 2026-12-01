@@ -5,9 +5,17 @@ import {
   type PublicKeyCredentialRequestOptionsJSON,
 } from '@simplewebauthn/browser';
 
-// In-memory session and reviewer tokens (never persisted in localStorage or sessionStorage)
+// In-memory session token (never persisted in localStorage or sessionStorage).
+// Native mobile builds set VITE_API_BASE_URL to the HTTPS PrivacyMonitor API origin.
+const API_BASE_URL = (import.meta.env.VITE_API_BASE_URL || '').replace(/\/+$/, '');
+
+function resolveApiUrl(url: string): string {
+  if (/^https?:\/\//i.test(url)) return url;
+  if (!API_BASE_URL) return url;
+  return `${API_BASE_URL}${url.startsWith('/') ? '' : '/'}${url}`;
+}
+
 let sessionToken: string | null = null;
-let reviewerToken: string | null = null;
 
 export function setSessionToken(token: string | null) {
   sessionToken = token;
@@ -15,14 +23,6 @@ export function setSessionToken(token: string | null) {
 
 export function getSessionToken(): string | null {
   return sessionToken;
-}
-
-export function setReviewerToken(token: string | null) {
-  reviewerToken = token;
-}
-
-export function getReviewerToken(): string | null {
-  return reviewerToken;
 }
 
 export async function apiRequest<T>(
@@ -39,11 +39,8 @@ export async function apiRequest<T>(
   if (sessionToken) {
     headers.Authorization = `Bearer ${sessionToken}`;
   }
-  if (reviewerToken && url.startsWith('/api/reviewer')) {
-    headers['X-Reviewer-Token'] = reviewerToken;
-  }
 
-  const res = await fetch(url, { ...options, headers });
+  const res = await fetch(resolveApiUrl(url), { ...options, headers });
   const contentType = res.headers.get('content-type') || '';
   if (contentType.includes('application/json')) {
     const data = await res.json();
@@ -59,15 +56,11 @@ export async function apiRequest<T>(
   return (await res.blob()) as unknown as T;
 }
 
-export async function fetchProtectedBlobUrl(
-  url: string,
-  useReviewerToken = false
-): Promise<string> {
+export async function fetchProtectedBlobUrl(url: string): Promise<string> {
   const headers: Record<string, string> = {};
   if (sessionToken) headers.Authorization = `Bearer ${sessionToken}`;
-  if (useReviewerToken && reviewerToken) headers['X-Reviewer-Token'] = reviewerToken;
 
-  const res = await fetch(url, { headers });
+  const res = await fetch(resolveApiUrl(url), { headers });
   if (!res.ok) throw new Error(`Failed to fetch protected resource (${res.status})`);
   const blob = await res.blob();
   return URL.createObjectURL(blob);

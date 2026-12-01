@@ -78,8 +78,10 @@ export default defineConfig(() => {
             },
           ],
         },
+        // Production PWA remains enabled.
+        // Avoid stale service-worker caches during local development.
         devOptions: {
-          enabled: true,
+          enabled: false,
           type: 'module',
         },
       }),
@@ -98,6 +100,23 @@ export default defineConfig(() => {
           const distAssets = path.resolve(distDir, 'src/assets');
           if (fs.existsSync(distDir) && fs.existsSync(srcAssets)) {
             fs.cpSync(srcAssets, distAssets, {recursive: true, force: true});
+          }
+
+          // Bundle the existing ONNX models for Capacitor native assets without
+          // duplicating the 38 MB SFace binary in the source tree.
+          const modelSource = path.resolve(__dirname, 'python-ai/models');
+          const modelDestination = path.resolve(distDir, 'biometric');
+          const modelFiles = [
+            'face_detection_yunet_2023mar.onnx',
+            'face_recognition_sface_2021dec.onnx',
+          ];
+          fs.mkdirSync(modelDestination, {recursive: true});
+          for (const modelFile of modelFiles) {
+            const sourceFile = path.resolve(modelSource, modelFile);
+            if (!fs.existsSync(sourceFile)) {
+              throw new Error(`Required native biometric model is missing: ${sourceFile}`);
+            }
+            fs.copyFileSync(sourceFile, path.resolve(modelDestination, modelFile));
           }
         },
       },

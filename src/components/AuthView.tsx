@@ -2,13 +2,13 @@ import React, { useEffect, useRef, useState } from 'react';
 import { Camera, CheckCircle2, KeyRound, Lock, Shield, Upload, UserCheck } from 'lucide-react';
 import { apiRequest, authenticateWithPasskey, fileToDataUrl, setSessionToken } from '../lib/api.ts';
 import type { UserState } from '../lib/types.ts';
+import { deleteNativeBiometricEnrollment, enrollNativeBiometric, inspectNativeEnrollmentImage, isNativeBiometricPlatform } from '../lib/nativeBiometric.ts';
 
 interface AuthViewProps {
   onAuthenticated: (user: UserState, recoveryCodes?: string[], previewVerifyToken?: string | null) => void;
-  onOpenReviewer: () => void;
 }
 
-export const AuthView: React.FC<AuthViewProps> = ({ onAuthenticated, onOpenReviewer }) => {
+export const AuthView: React.FC<AuthViewProps> = ({ onAuthenticated }) => {
   const [mode, setMode] = useState<'login' | 'register'>('login');
   const [loginMethod, setLoginMethod] = useState<'password' | 'pin' | 'recovery'>('password');
 
@@ -199,7 +199,23 @@ export const AuthView: React.FC<AuthViewProps> = ({ onAuthenticated, onOpenRevie
     }
 
     setLoading(true);
+    let nativeTemplateCreated = false;
+    const nativePlatform = isNativeBiometricPlatform();
     try {
+      if (nativePlatform) {
+        const localInspection = await inspectNativeEnrollmentImage(selfieDataUrl);
+        if (localInspection.status !== 'passed') {
+          throw new Error(localInspection.reason || 'On-device YuNet/SFace could not validate this enrollment image.');
+        }
+        const localEnrollment = await enrollNativeBiometric(regEmail, selfieDataUrl);
+        if (localEnrollment.status !== 'enrolled') {
+          throw new Error(localEnrollment.status === 'already_enrolled'
+            ? 'A device-local template already exists for this account. Sign in and manage the existing device template before registering again.'
+            : (localEnrollment.reason || 'Could not create the on-device biometric template.'));
+        }
+        nativeTemplateCreated = true;
+      }
+
       const res = await apiRequest<{
         token: string;
         user: UserState;
@@ -219,6 +235,13 @@ export const AuthView: React.FC<AuthViewProps> = ({ onAuthenticated, onOpenRevie
       setSessionToken(res.token);
       onAuthenticated(res.user, res.recoveryCodes, res.previewVerificationToken);
     } catch (err) {
+      if (nativeTemplateCreated) {
+        try {
+          await deleteNativeBiometricEnrollment(regEmail);
+        } catch {
+          // A failed account registration must not be treated as a successful local enrollment.
+        }
+      }
       setError(err instanceof Error ? err.message : 'Registration failed.');
     } finally {
       setLoading(false);
@@ -232,15 +255,6 @@ export const AuthView: React.FC<AuthViewProps> = ({ onAuthenticated, onOpenRevie
           <div className="flex items-center gap-2.5 whitespace-nowrap shrink-0">
             <Shield className="w-5 h-5 text-[#15395A] dark:text-sky-400" />
             <span className="font-display text-lg font-bold tracking-tight">Privacy Monitor</span>
-          </div>
-          <div className="flex items-center gap-4 shrink-0">
-            <button
-              type="button"
-              onClick={onOpenReviewer}
-              className="text-sm font-medium text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white underline-offset-4 hover:underline whitespace-nowrap shrink-0 cursor-pointer"
-            >
-              Reviewer Audit Console
-            </button>
           </div>
         </div>
       </header>
@@ -382,7 +396,7 @@ export const AuthView: React.FC<AuthViewProps> = ({ onAuthenticated, onOpenRevie
                       ? 'Enter your password'
                       : loginMethod === 'pin'
                       ? '4–8 digit fallback PIN'
-                      : 'PM-XXXX-XXXX'
+                      : 'PM-XXXX-XXXX-XXXX-XXXX-XXXX'
                   }
                   className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3.5 py-2.5 text-sm font-mono focus:outline-none focus:ring-2 focus:ring-[#15395A] dark:focus:ring-sky-500"
                 />
@@ -586,7 +600,7 @@ export const AuthView: React.FC<AuthViewProps> = ({ onAuthenticated, onOpenRevie
                   className="mt-0.5 rounded border-slate-300"
                 />
                 <span>
-                  <strong>Optional third-party AI visual screening:</strong> Allow sending my enrollment selfie and monitoring/sequence photos to the external Google Gemini API for automated 1:1 facial similarity comparison. If unchecked, images stay encrypted locally and are reviewed manually.
+                  <strong>Optional third-party AI visual screening:</strong> Allow sending my enrollment selfie and monitoring/sequence photos to the external Google Gemini API for automated 1:1 facial similarity comparison. If unchecked, images remain encrypted at rest and are processed by the app's local YuNet/SFace biometric engine when automatic verification is performed.
                 </span>
               </label>
 

@@ -3,6 +3,9 @@
   "private": true,
   "version": "0.0.0",
   "type": "module",
+  "engines": {
+    "node": ">=22.18.0"
+  },
   "scripts": {
     "dev": "tsx server.ts",
     "start": "node server.ts",
@@ -11,7 +14,14 @@
     "clean": "rm -rf dist server.js release",
     "lint": "tsc --noEmit",
     "test": "tsx --test tests/*.test.ts",
-    "package:prod": "tsx scripts/package-prod.ts"
+    "package:prod": "tsx scripts/package-prod.ts",
+    "backup": "tsx scripts/backup.ts",
+    "mobile:sync": "npm run build && cap sync",
+    "mobile:android": "cap open android",
+    "mobile:ios": "cap open ios",
+    "mobile:add:android": "cap add android",
+    "mobile:add:ios": "cap add ios",
+    "lockfile:check": "node scripts/check-lockfile.mjs"
   },
   "dependencies": {
     "@google/genai": "^3.6.1",
@@ -23,21 +33,28 @@
     "express": "^4.21.2",
     "lucide-react": "^0.546.0",
     "motion": "^12.23.24",
+    "nodemailer": "^10.6.1",
     "react": "^19.0.1",
     "react-dom": "^19.0.1",
     "vite": "^8.3.0",
-    "vite-plugin-pwa": "^2.0.0"
+    "vite-plugin-pwa": "^2.0.0",
+    "@capacitor/core": "^7.0.0",
+    "@capacitor/android": "^7.0.0",
+    "@capacitor/ios": "^7.0.0",
+    "@privacymonitor/native-biometric": "file:mobile/native-biometric"
   },
   "devDependencies": {
     "@types/express": "^4.17.21",
     "@types/node": "^22.14.0",
+    "@types/nodemailer": "^8.0.2",
     "@types/react": "^19.3.0",
     "@types/react-dom": "^19.3.0",
     "autoprefixer": "^10.4.21",
     "esbuild": "^0.28.2",
     "tailwindcss": "^4.3.3",
     "tsx": "^4.21.0",
-    "typescript": "^7.0.2"
+    "typescript": "^7.0.2",
+    "@capacitor/cli": "^7.0.0"
   },
   "allowScripts": {
     "esbuild@0.28.2": true,

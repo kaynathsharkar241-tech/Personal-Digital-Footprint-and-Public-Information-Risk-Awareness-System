@@ -8,6 +8,7 @@ import {
   Camera,
   ClipboardCheck,
   FolderKanban,
+  Fingerprint,
   LayoutDashboard,
   LogOut,
   Menu,
@@ -15,27 +16,27 @@ import {
   Radar,
   Settings,
   Shield,
-  ShieldCheck,
   Sun,
   UserCheck,
   X,
 } from 'lucide-react';
-import { apiRequest, setReviewerToken, setSessionToken } from './lib/api.ts';
+import { apiRequest, setSessionToken } from './lib/api.ts';
 import type { DashboardData, UserState } from './lib/types.ts';
 import { AuthView } from './components/AuthView.tsx';
 import { DashboardView } from './components/DashboardView.tsx';
 import { IdentityView } from './components/IdentityView.tsx';
+import { IdentityManagerView } from './components/IdentityManagerView.tsx';
 import { MonitoringScansView } from './components/MonitoringScansView.tsx';
 import { QuestionnaireView } from './components/QuestionnaireView.tsx';
 import { PhotosView } from './components/PhotosView.tsx';
 import { CasesView } from './components/CasesView.tsx';
 import { SettingsView } from './components/SettingsView.tsx';
-import { ReviewerConsoleView } from './components/ReviewerConsoleView.tsx';
 import { OfflineIndicator, PWAInstallButton } from './components/PWAInstallButton.tsx';
 
 type TabKey =
   | 'dashboard'
   | 'identity'
+  | 'identityManager'
   | 'monitoring'
   | 'questionnaire'
   | 'photos'
@@ -45,6 +46,7 @@ type TabKey =
 const NAV_ITEMS: Array<{ key: TabKey; label: string; icon: React.FC<{ className?: string }> }> = [
   { key: 'dashboard', label: 'Overview', icon: LayoutDashboard },
   { key: 'identity', label: 'Identity Verification', icon: UserCheck },
+  { key: 'identityManager', label: 'Identity Manager & Image Discovery', icon: Fingerprint },
   { key: 'monitoring', label: 'Monitoring & Scans', icon: Radar },
   { key: 'questionnaire', label: 'Exposure & Guides', icon: ClipboardCheck },
   { key: 'photos', label: 'Photo Vault', icon: Camera },
@@ -66,7 +68,6 @@ export default function App() {
     }
   });
 
-  const [reviewerOpen, setReviewerOpen] = useState(false);
   const [recoveryCodesModal, setRecoveryCodesModal] = useState<string[] | null>(null);
   const [previewVerifyToken, setPreviewVerifyToken] = useState<string | null>(null);
   const [scanning, setScanning] = useState(false);
@@ -139,7 +140,6 @@ export default function App() {
       // ignore network error on sign out
     }
     setSessionToken(null);
-    setReviewerToken(null);
     setUser(null);
     setDashboard(null);
     setPreviewVerifyToken(null);
@@ -182,7 +182,6 @@ export default function App() {
       {!user ? (
         <AuthView
           onAuthenticated={handleAuthenticated}
-          onOpenReviewer={() => setReviewerOpen(true)}
         />
       ) : (
         <div className="min-h-screen flex">
@@ -219,14 +218,6 @@ export default function App() {
             </nav>
 
             <div className="p-4 border-t border-slate-200 dark:border-slate-800 space-y-2">
-              <button
-                type="button"
-                onClick={() => setReviewerOpen(true)}
-                className="w-full flex items-center gap-2 px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-medium hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer"
-              >
-                <ShieldCheck className="w-3.5 h-3.5 text-[#15395A] dark:text-sky-400 shrink-0" />
-                <span>Reviewer Audit Console</span>
-              </button>
               <button
                 type="button"
                 onClick={handleLogout}
@@ -286,17 +277,6 @@ export default function App() {
                   })}
                 </nav>
                 <div className="p-3 border-t border-slate-200 dark:border-slate-800 space-y-2">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setMobileMenuOpen(false);
-                      setReviewerOpen(true);
-                    }}
-                    className="w-full flex items-center gap-2 px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-medium cursor-pointer"
-                  >
-                    <ShieldCheck className="w-3.5 h-3.5" />
-                    <span>Reviewer Audit Console</span>
-                  </button>
                   <button
                     type="button"
                     onClick={handleLogout}
@@ -367,9 +347,10 @@ export default function App() {
                     setUser(u);
                     refreshDashboard();
                   }}
-                  onOpenReviewer={() => setReviewerOpen(true)}
                 />
               )}
+
+              {activeTab === 'identityManager' && <IdentityManagerView />}
 
               {activeTab === 'monitoring' && (
                 <MonitoringScansView
@@ -451,15 +432,6 @@ export default function App() {
             </button>
           </div>
         </div>
-      )}
-
-      {reviewerOpen && (
-        <ReviewerConsoleView
-          onClose={() => setReviewerOpen(false)}
-          onDecisionApplied={() => {
-            if (user) refreshDashboard();
-          }}
-        />
       )}
 
       <OfflineIndicator />

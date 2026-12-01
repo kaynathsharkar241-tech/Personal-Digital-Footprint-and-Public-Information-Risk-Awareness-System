@@ -17,21 +17,12 @@ import {
 
 let baseUrl = '';
 let closeServer: (() => Promise<void>) | null = null;
-let reviewerToken = '';
 
 describe('Encrypted Backup Restoration & Clean Production ZIP Tests', () => {
   before(async () => {
-    process.env.REVIEWER_PASSCODE = 'BackupAdminPass#2026';
     const srv = await startIsolatedServer(false);
     baseUrl = srv.baseUrl;
     closeServer = srv.close;
-
-    const unlock = await apiFetch(baseUrl, '/api/reviewer/unlock', {
-      method: 'POST',
-      body: { passcode: 'BackupAdminPass#2026' },
-    });
-    assert.equal(unlock.status, 200);
-    reviewerToken = unlock.data.reviewerToken as string;
   });
 
   after(async () => {
@@ -79,56 +70,29 @@ describe('Encrypted Backup Restoration & Clean Production ZIP Tests', () => {
     assert.equal(evRes.status, 201);
     const evId = evRes.data.id as number;
 
-    // Export encrypted backup via Reviewer HTTP endpoint
-    const exportRes = await apiFetch(baseUrl, '/api/reviewer/backup/export', {
-      method: 'POST',
-      reviewerToken,
-      body: { passphrase: 'VaultBackupPassphrase#2026!' },
-    });
-    assert.equal(exportRes.status, 200);
-    assert.ok(Buffer.isBuffer(exportRes.data));
-    const backupBuf = exportRes.data;
+    // Export encrypted backup (operator function; there is no HTTP endpoint)
+    const { createEncryptedBackup, decryptAndValidateBackup, restoreEncryptedBackupLive } =
+      await import('../server/backup.ts');
+    const exported = createEncryptedBackup('VaultBackupPassphrase#2026!');
+    const backupBuf = exported.archiveBuffer;
     const backupText = backupBuf.toString('utf8');
     assert.ok(backupText.includes('PRIVACY_MONITOR_ENC_BACKUP_V1'));
     assert.ok(!backupText.includes('Sensitive encrypted evidence'));
 
     // Verify wrong passphrase rejected
-    const badPassVerify = await apiFetch(baseUrl, '/api/reviewer/backup/verify', {
-      method: 'POST',
-      reviewerToken,
-      body: {
-        passphrase: 'WrongPassphrase#2026!',
-        backupBase64: backupBuf.toString('base64'),
-      },
-    });
-    assert.equal(badPassVerify.status, 400);
+    assert.throws(() => decryptAndValidateBackup(backupBuf, 'WrongPassphrase#2026!'));
 
     // Verify tampered ciphertext rejected
     const parsedEnv = JSON.parse(backupText) as Record<string, unknown>;
     parsedEnv.ciphertextB64 = Buffer.from('tampered-data').toString('base64');
-    const tamperedVerify = await apiFetch(baseUrl, '/api/reviewer/backup/verify', {
-      method: 'POST',
-      reviewerToken,
-      body: {
-        passphrase: 'VaultBackupPassphrase#2026!',
-        backupBase64: Buffer.from(JSON.stringify(parsedEnv)).toString('base64'),
-      },
-    });
-    assert.equal(tamperedVerify.status, 400);
+    assert.throws(() =>
+      decryptAndValidateBackup(Buffer.from(JSON.stringify(parsedEnv)), 'VaultBackupPassphrase#2026!')
+    );
 
     // Valid backup verification passes integrity_check
-    const goodVerify = await apiFetch(baseUrl, '/api/reviewer/backup/verify', {
-      method: 'POST',
-      reviewerToken,
-      body: {
-        passphrase: 'VaultBackupPassphrase#2026!',
-        backupBase64: backupBuf.toString('base64'),
-      },
-    });
-    assert.equal(goodVerify.status, 200);
-    assert.equal(goodVerify.data.valid, true);
-    assert.equal(goodVerify.data.tableCounts.users, 1);
-    assert.equal(goodVerify.data.tableCounts.evidence, 1);
+    const goodVerify = decryptAndValidateBackup(backupBuf, 'VaultBackupPassphrase#2026!');
+    assert.equal(goodVerify.tableCounts.users, 1);
+    assert.equal(goodVerify.tableCounts.evidence, 1);
 
     // Simulate total account deletion / data loss
     const delRes = await apiFetch(baseUrl, '/api/settings/account', {
@@ -139,16 +103,8 @@ describe('Encrypted Backup Restoration & Clean Production ZIP Tests', () => {
     assert.equal(delRes.status, 200);
 
     // Restore from encrypted backup
-    const restoreRes = await apiFetch(baseUrl, '/api/reviewer/backup/restore', {
-      method: 'POST',
-      reviewerToken,
-      body: {
-        passphrase: 'VaultBackupPassphrase#2026!',
-        backupBase64: backupBuf.toString('base64'),
-      },
-    });
-    assert.equal(restoreRes.status, 200);
-    assert.equal(restoreRes.data.ok, true);
+    const restoreRes = restoreEncryptedBackupLive(backupBuf, 'VaultBackupPassphrase#2026!');
+    assert.equal(restoreRes.dbSha256, goodVerify.dbSha256);
 
     // Verify restored user can sign in and download decrypted evidence bytes identically
     const loginAfter = await apiFetch(baseUrl, '/api/auth/login', {
@@ -176,7 +132,7 @@ describe('Encrypted Backup Restoration & Clean Production ZIP Tests', () => {
       restoredPath
     );
     assert.equal(fs.existsSync(restoredPath), true);
-    assert.equal(fileRes.dbSha256, goodVerify.data.dbSha256);
+    assert.equal(fileRes.dbSha256, goodVerify.dbSha256);
   });
 
   it('builds deterministic production ZIP containing zero SQLite databases, WAL files, secrets, or Python scripts', () => {

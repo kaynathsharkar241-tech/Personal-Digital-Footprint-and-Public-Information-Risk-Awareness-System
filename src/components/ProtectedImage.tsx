@@ -6,7 +6,6 @@ interface ProtectedImageProps {
   src: string;
   alt: string;
   className?: string;
-  useReviewerToken?: boolean;
   refreshKey?: number | string;
 }
 
@@ -14,7 +13,6 @@ export const ProtectedImage: React.FC<ProtectedImageProps> = ({
   src,
   alt,
   className = '',
-  useReviewerToken = false,
   refreshKey = 0,
 }) => {
   const [blobUrl, setBlobUrl] = useState<string | null>(null);
@@ -26,7 +24,7 @@ export const ProtectedImage: React.FC<ProtectedImageProps> = ({
     setError(false);
     setBlobUrl(null);
 
-    fetchProtectedBlobUrl(src, useReviewerToken)
+    fetchProtectedBlobUrl(src)
       .then((url) => {
         if (!active) {
           URL.revokeObjectURL(url);
@@ -43,7 +41,7 @@ export const ProtectedImage: React.FC<ProtectedImageProps> = ({
       active = false;
       if (createdUrl) URL.revokeObjectURL(createdUrl);
     };
-  }, [src, useReviewerToken, refreshKey]);
+  }, [src, refreshKey]);
 
   if (error) {
     return (

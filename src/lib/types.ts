@@ -5,10 +5,8 @@ export interface UserState {
   createdAt: string;
   emailVerified: boolean;
   emailVerifiedAt: string | null;
-  selfieStatus: 'missing' | 'pending_review' | 'approved' | 'rejected';
+  selfieStatus: 'missing' | 'pending_biometric' | 'biometric_verified';
   selfieConsentAt: string | null;
-  selfieReviewedAt: string | null;
-  selfieReviewerNote: string;
   aiBiometricConsent: boolean;
   aiBiometricConsentAt: string | null;
   latestLiveness: {
@@ -180,9 +178,7 @@ export interface EvidenceItem {
 export interface MonitoringPhoto {
   id: number;
   label: string;
-  status: 'pending_review' | 'approved' | 'rejected';
-  reviewer_note: string;
-  reviewed_at: string | null;
+  status: 'verified' | 'rejected' | 'inconclusive';
   match_result: string;
   match_reason: string | null;
   match_confidence: number | null;

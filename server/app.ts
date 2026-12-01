@@ -1,4 +1,15 @@
+import { validateEnrollmentSelfie } from './enrollmentValidation.ts';
+import { evaluateBiometricVerification } from './biometricDecision.ts';
+import { compareEnrolledFace } from './faceMatcher.ts';
 import crypto from 'node:crypto';
+import { inspectFace, assessMovement } from './faceEngine.ts';
+import {
+  generateEmailOTP,
+  hashEmailOTP,
+  getOTPExpiry,
+  isEmailConfigured,
+  sendVerificationEmail,
+} from './email.ts';
 import type http from 'node:http';
 import path from 'node:path';
 import express, { type NextFunction, type Request, type Response } from 'express';
@@ -14,6 +25,7 @@ import {
   type RegistrationResponseJSON,
 } from '@simplewebauthn/server';
 import { db, utcNow } from './db.ts';
+import { buildImageSearchQuery, normalizeIdentityAsset } from './identityManager.ts';
 import {
   decryptBuffer,
   encryptBuffer,
@@ -33,6 +45,7 @@ import {
 } from './gemini.ts';
 import { CATEGORIES, QUESTIONS, RESPONSE_GUIDES, computePriority } from './scanner.ts';
 import { getProviderCatalog } from './providers/registry.ts';
+import { SOCIAL_PLATFORMS } from './providers/socialPlatforms.ts';
 import { checkPwnedPasswordRange } from './providers/threatWebOsint.ts';
 import {
   checkAndConsumeRateLimit,
@@ -42,11 +55,6 @@ import {
   resolveWebAuthnRP,
   securityHeadersMiddleware,
 } from './security.ts';
-import {
-  createEncryptedBackup,
-  decryptAndValidateBackup,
-  restoreEncryptedBackupLive,
-} from './backup.ts';
 import { executeScanForUser, getSchedulerStatus } from './scheduler.ts';
 import { buildAccountReportPdf, buildCaseDossierPdf } from './reportPdf.ts';
 
@@ -59,10 +67,10 @@ function resolvePublicBaseUrl(req: Request): string {
   if (envUrl && /^https?:\/\//i.test(envUrl)) {
     return envUrl.replace(/\/+$/, '');
   }
-  const proto = String(req.headers['x-forwarded-proto'] || req.protocol || 'http').split(',')[0].trim();
-  const host = String(req.headers['x-forwarded-host'] || req.headers.host || '127.0.0.1:3000')
-    .split(',')[0]
-    .trim();
+  // Express resolves protocol and hostname using its trust-proxy policy.
+  // Prefer an explicitly configured public URL in production.
+  const proto = req.protocol;
+  const host = req.get('host') || '127.0.0.1:3000';
   return `${proto}://${host}`;
 }
 
@@ -173,14 +181,12 @@ export function getEnrollmentState(userId: number) {
 
   const enrollment = db
     .prepare(
-      'SELECT status, consent_at, reviewed_at, reviewer_note, ai_biometric_consent, ai_biometric_consent_at FROM identity_enrollments WHERE user_id = ?'
+      'SELECT status, consent_at, ai_biometric_consent, ai_biometric_consent_at FROM identity_enrollments WHERE user_id = ?'
     )
     .get(userId) as
     | {
         status: string;
         consent_at: string;
-        reviewed_at: string | null;
-        reviewer_note: string;
         ai_biometric_consent: number;
         ai_biometric_consent_at: string | null;
       }
@@ -218,8 +224,6 @@ export function getEnrollmentState(userId: number) {
     emailVerifiedAt: user.email_verified_at,
     selfieStatus: enrollment?.status ?? 'missing',
     selfieConsentAt: enrollment?.consent_at ?? null,
-    selfieReviewedAt: enrollment?.reviewed_at ?? null,
-    selfieReviewerNote: enrollment?.reviewer_note ?? '',
     aiBiometricConsent: Boolean(enrollment?.ai_biometric_consent),
     aiBiometricConsentAt: enrollment?.ai_biometric_consent_at ?? null,
     latestLiveness: latestLiveness ?? null,
@@ -227,7 +231,7 @@ export function getEnrollmentState(userId: number) {
     passkeyCount,
     recoveryCodesRemaining,
     googleLinked: Boolean(user.google_sub),
-    liveScanReady: Boolean(user.email_verified_at && enrollment?.status === 'approved'),
+    liveScanReady: Boolean(user.email_verified_at && enrollment?.status === 'biometric_verified'),
   };
 }
 
@@ -265,78 +269,86 @@ function getPriorityWeights(userId: number) {
   );
 }
 
-function issueReviewerToken(): string {
-  const expMs = Date.now() + 30 * 60 * 1000;
-  const payload = `${expMs}.${crypto.randomBytes(16).toString('hex')}`;
-  const sig = crypto
-    .createHmac('sha256', SESSION_SIGNING_SECRET)
-    .update(payload)
-    .digest('base64url');
-  const token = `${payload}.${sig}`;
-  const now = utcNow();
-  const expiresIso = new Date(expMs).toISOString().replace(/\.\d{3}Z$/, 'Z');
+type LocalPhotoMatch = {
+  matchResult: 'match' | 'no_match' | 'inconclusive';
+  matchReason: string;
+};
 
-  db.prepare('DELETE FROM reviewer_sessions WHERE expires_at < ?').run(now);
-  db.prepare(
-    'INSERT INTO reviewer_sessions (token_hash, expires_at, created_at, last_used_at) VALUES (?, ?, ?, ?)'
-  ).run(sha256Hex(token), expiresIso, now, now);
-
-  return token;
+// Automatic, fully local photo verification: YuNet face quality check plus an
+// SFace comparison against the biometrically verified enrollment selfie.
+// No human review and no third party are involved.
+async function localPhotoMatch(
+  enrolled: { encrypted_selfie: Uint8Array; iv: Uint8Array; auth_tag: Uint8Array },
+  image: Buffer
+): Promise<LocalPhotoMatch> {
+  const inspection = await inspectFace(image);
+  if (inspection.status !== 'passed') {
+    return { matchResult: 'inconclusive', matchReason: inspection.reason };
+  }
+  const configured = process.env.SFACE_COSINE_THRESHOLD?.trim();
+  const threshold = configured ? Number(configured) : NaN;
+  if (!Number.isFinite(threshold) || threshold <= 0 || threshold >= 1) {
+    return { matchResult: 'inconclusive', matchReason: 'A calibrated SFace threshold is not configured.' };
+  }
+  let reference: Buffer | null = null;
+  try {
+    reference = decryptBuffer(enrolled.encrypted_selfie, enrolled.iv, enrolled.auth_tag);
+    const comparison = await compareEnrolledFace(reference.toString('base64'), image.toString('base64'));
+    if (comparison.status !== 'compared') {
+      return { matchResult: 'inconclusive', matchReason: comparison.message };
+    }
+    return {
+      matchResult: comparison.cosineSimilarity >= threshold ? 'match' : 'no_match',
+      matchReason:
+        'Local SFace comparison completed; cosine similarity: ' +
+        comparison.cosineSimilarity.toFixed(6) +
+        '. Score is not an identity probability.',
+    };
+  } catch {
+    return { matchResult: 'inconclusive', matchReason: 'Local biometric comparison unavailable.' };
+  } finally {
+    reference?.fill(0);
+  }
 }
 
-function verifyReviewerToken(token: string): boolean {
-  const parts = token.split('.');
-  if (parts.length !== 3) return false;
-  const [expStr, nonce, sig] = parts;
-  const exp = Number(expStr);
-  if (!Number.isFinite(exp) || exp < Date.now()) return false;
-  const expectedSig = crypto
-    .createHmac('sha256', SESSION_SIGNING_SECRET)
-    .update(`${expStr}.${nonce}`)
-    .digest('base64url');
-  const a = Buffer.from(sig);
-  const b = Buffer.from(expectedSig);
-  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return false;
-
-  const now = utcNow();
-  const row = db
-    .prepare('SELECT token_hash, expires_at FROM reviewer_sessions WHERE token_hash = ?')
-    .get(sha256Hex(token)) as { token_hash: string; expires_at: string } | undefined;
-  if (!row || row.expires_at < now) {
-    if (row) db.prepare('DELETE FROM reviewer_sessions WHERE token_hash = ?').run(row.token_hash);
-    return false;
-  }
-  db.prepare('UPDATE reviewer_sessions SET last_used_at = ? WHERE token_hash = ?').run(
-    now,
-    row.token_hash
-  );
-  return true;
+function photoStatusFor(matchResult: string): 'verified' | 'rejected' | 'inconclusive' {
+  if (matchResult === 'match') return 'verified';
+  if (matchResult === 'no_match') return 'rejected';
+  return 'inconclusive';
 }
 
-function requireReviewer(req: Request, res: Response, next: NextFunction) {
-  const token = String(req.headers['x-reviewer-token'] || '');
-  if (!token || !verifyReviewerToken(token)) {
-    res.status(403).json({ error: 'Reviewer authentication required.' });
-    return;
+// Re-run automatic verification for photos that were uploaded before the account
+// passed biometric verification (or that were inconclusive). Never throws.
+async function reverifyUserPhotos(userId: number): Promise<void> {
+  try {
+    const enrolled = db
+      .prepare(
+        'SELECT encrypted_selfie, iv, auth_tag, status FROM identity_enrollments WHERE user_id = ?'
+      )
+      .get(userId) as
+      | { encrypted_selfie: Uint8Array; iv: Uint8Array; auth_tag: Uint8Array; status: string }
+      | undefined;
+    if (!enrolled || enrolled.status !== 'biometric_verified') return;
+    const photos = db
+      .prepare(
+        "SELECT id, encrypted_image, iv, auth_tag FROM monitoring_photos WHERE user_id = ? AND status = 'inconclusive'"
+      )
+      .all(userId) as Array<{ id: number; encrypted_image: Uint8Array; iv: Uint8Array; auth_tag: Uint8Array }>;
+    for (const photo of photos) {
+      try {
+        const plain = decryptBuffer(photo.encrypted_image, photo.iv, photo.auth_tag);
+        const result = await localPhotoMatch(enrolled, plain);
+        const now = utcNow();
+        db.prepare(
+          'UPDATE monitoring_photos SET status = ?, match_result = ?, match_reason = ?, matched_at = ? WHERE id = ? AND user_id = ?'
+        ).run(photoStatusFor(result.matchResult), result.matchResult, result.matchReason, now, photo.id, userId);
+      } catch {
+        // Leave this photo inconclusive and continue with the rest.
+      }
+    }
+  } catch {
+    // Automatic re-verification is best effort.
   }
-  next();
-}
-
-function isReviewerConfigured(): {
-  configured: boolean;
-  viaEnv: boolean;
-  bootstrapRequired: boolean;
-} {
-  if (process.env.REVIEWER_PASSCODE?.trim()) {
-    return { configured: true, viaEnv: true, bootstrapRequired: false };
-  }
-  const row = db.prepare('SELECT id FROM reviewer_config WHERE id = 1').get();
-  const configured = Boolean(row);
-  return {
-    configured,
-    viaEnv: false,
-    bootstrapRequired: Boolean(!configured && process.env.REVIEWER_BOOTSTRAP_TOKEN?.trim()),
-  };
 }
 
 function enrichScanSummary(scanRow: {
@@ -388,10 +400,28 @@ export async function createApp(options?: {
   isProd?: boolean;
   httpServer?: http.Server;
   skipVite?: boolean;
+  enrollmentInspector?: typeof validateEnrollmentSelfie;
 }) {
   const isProd = options?.isProd ?? process.env.NODE_ENV === 'production';
+  const testDbDirectory = path.basename(
+    path.dirname(process.env.PRIVACY_DB_PATH || '')
+  );
+  if (options?.enrollmentInspector && !testDbDirectory.startsWith('pm-test-')) {
+    throw new Error('Test enrollment inspector is forbidden outside an isolated test database.');
+  }
+  const enrollmentInspector =
+    options?.enrollmentInspector ?? validateEnrollmentSelfie;
+
   const app = express();
-  app.set('trust proxy', 1);
+  // Trust forwarded client information only when explicitly configured.
+  // Use 0 for local/direct access and 1 behind one trusted reverse proxy.
+  const proxyHops = Number(process.env.TRUST_PROXY_HOPS ?? '0');
+
+  if (!Number.isInteger(proxyHops) || proxyHops < 0 || proxyHops > 1) {
+    throw new Error('TRUST_PROXY_HOPS must be 0 or 1.');
+  }
+
+  app.set('trust proxy', proxyHops);
   app.use(securityHeadersMiddleware(isProd));
   app.use(express.json({ limit: '15mb' }));
 
@@ -430,19 +460,11 @@ export async function createApp(options?: {
 
   const emailConfirmLimiter = createRateLimitMiddleware({
     prefix: 'email_confirm',
-    maxAttempts: 10,
+    maxAttempts: 5,
     windowMs: 15 * 60 * 1000,
     lockDurationMs: 15 * 60 * 1000,
     keyFn: (req) => String((req as AuthedRequest).userId || getClientIp(req)),
     message: 'Too many email verification attempts. Please wait and issue a new token.',
-  });
-
-  const reviewerClaimLimiter = createRateLimitMiddleware({
-    prefix: 'reviewer_claim',
-    maxAttempts: 10,
-    windowMs: 15 * 60 * 1000,
-    lockDurationMs: 15 * 60 * 1000,
-    message: 'Too many reviewer claim attempts. Please retry later.',
   });
 
   const sensitiveAccountLimiter = createRateLimitMiddleware({
@@ -552,7 +574,7 @@ export async function createApp(options?: {
   });
 
   // --- Auth & Registration ---
-  app.post('/api/auth/register', registerIpLimiter, (req, res) => {
+  app.post('/api/auth/register', registerIpLimiter, async (req, res) => {
     try {
       const name = String(req.body?.fullName || '').trim().slice(0, 120);
       const email = String(req.body?.email || '').trim().toLowerCase().slice(0, 254);
@@ -579,6 +601,15 @@ export async function createApp(options?: {
       }
 
       const { buffer: selfieBuf, mime } = parseDataUrlImage(selfieDataUrl);
+
+      const selfieValidation = await enrollmentInspector(selfieBuf);
+
+      if (selfieValidation.status !== 'accepted') {
+        res.status(selfieValidation.status === 'rejected' ? 422 : 503).json({
+          error: selfieValidation.reason
+        });
+        return;
+      }
       const encSelfie = encryptBuffer(selfieBuf);
       const selfieHash = sha256Hex(selfieBuf);
       const now = utcNow();
@@ -597,7 +628,7 @@ export async function createApp(options?: {
       db.prepare(
         `INSERT INTO identity_enrollments
          (user_id, encrypted_selfie, iv, auth_tag, mime, selfie_sha256, consent_at, status, ai_biometric_consent, ai_biometric_consent_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, 'pending_review', ?, ?)`
+         VALUES (?, ?, ?, ?, ?, ?, ?, 'pending_biometric', ?, ?)`
       ).run(
         userId,
         encSelfie.encrypted,
@@ -628,11 +659,24 @@ export async function createApp(options?: {
         insertCode.run(userId, c.hash, now);
       }
 
-      const emailTok = generateToken(24);
-      const expiresAt = new Date(Date.now() + 15 * 60 * 1000).toISOString().replace(/\.\d{3}Z$/, 'Z');
-      db.prepare(
-        'INSERT INTO email_tokens (user_id, token_hash, expires_at, created_at) VALUES (?, ?, ?, ?)'
-      ).run(userId, emailTok.hash, expiresAt, now);
+      let emailSent = false;
+
+      if (isEmailConfigured()) {
+        const otp = generateEmailOTP();
+        const otpHash = hashEmailOTP(userId, otp, SESSION_SIGNING_SECRET);
+
+        db.prepare(
+          'INSERT INTO email_tokens (user_id, token_hash, expires_at, created_at) VALUES (?, ?, ?, ?)'
+        ).run(userId, otpHash, getOTPExpiry(), now);
+
+        try {
+          await sendVerificationEmail(email, otp);
+          emailSent = true;
+        } catch {
+          db.prepare('DELETE FROM email_tokens WHERE user_id = ? AND token_hash = ?')
+            .run(userId, otpHash);
+        }
+      }
 
       db.prepare('INSERT INTO notifications (user_id, body, created_at) VALUES (?, ?, ?)').run(
         userId,
@@ -647,8 +691,8 @@ export async function createApp(options?: {
         token: sessionToken,
         user: userState,
         recoveryCodes: recoveryCodes.map((c) => c.plain),
-        previewVerificationToken: !process.env.SMTP_HOST ? emailTok.raw : null,
-        smtpConfigured: Boolean(process.env.SMTP_HOST?.trim() && process.env.MAIL_FROM?.trim()),
+        emailSent,
+        emailConfigured: isEmailConfigured(),
       });
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Registration failed.' });
@@ -1410,7 +1454,7 @@ try {
     }
   );
 
-  app.post('/api/auth/verify-email/resend', requireAuth, emailResendLimiter, (req: AuthedRequest, res) => {
+  app.post('/api/auth/verify-email/resend', requireAuth, emailResendLimiter, async (req: AuthedRequest, res) => {
     const user = getEnrollmentState(req.userId!);
     if (!user) {
       res.status(401).json({ error: 'Account not found.' });
@@ -1437,25 +1481,39 @@ try {
       }
     }
 
+    if (!isEmailConfigured()) {
+      res.status(503).json({ error: 'Email delivery is not configured.' });
+      return;
+    }
+
     const now = utcNow();
-    db.prepare('DELETE FROM email_tokens WHERE user_id = ?').run(req.userId!);
-    const tok = generateToken(24);
-    const expiresAt = new Date(Date.now() + 15 * 60 * 1000).toISOString().replace(/\.\d{3}Z$/, 'Z');
+    const userId = req.userId!;
+    const otp = generateEmailOTP();
+    const otpHash = hashEmailOTP(userId, otp, SESSION_SIGNING_SECRET);
+
+    db.prepare('DELETE FROM email_tokens WHERE user_id = ?').run(userId);
+
     db.prepare(
       'INSERT INTO email_tokens (user_id, token_hash, expires_at, created_at) VALUES (?, ?, ?, ?)'
-    ).run(req.userId!, tok.hash, expiresAt, now);
+    ).run(userId, otpHash, getOTPExpiry(), now);
 
-    res.json({
-      sent: true,
-      previewVerificationToken: !process.env.SMTP_HOST ? tok.raw : null,
-      smtpConfigured: Boolean(process.env.SMTP_HOST?.trim() && process.env.MAIL_FROM?.trim()),
-    });
+    try {
+      await sendVerificationEmail(req.userEmail!, otp);
+      res.json({ sent: true });
+    } catch {
+      db.prepare('DELETE FROM email_tokens WHERE user_id = ? AND token_hash = ?')
+        .run(userId, otpHash);
+
+      res.status(503).json({
+        error: 'Unable to send verification email. Please try again later.'
+      });
+    }
   });
 
   app.post('/api/auth/verify-email/confirm', requireAuth, emailConfirmLimiter, (req: AuthedRequest, res) => {
     const token = String(req.body?.token || '').trim();
-    if (!token) {
-      res.status(400).json({ error: 'Verification token is required.' });
+    if (!/^\d{6}$/.test(token)) {
+      res.status(400).json({ error: 'Enter a valid six-digit verification code.' });
       return;
     }
     const now = utcNow();
@@ -1463,7 +1521,7 @@ try {
       .prepare(
         'SELECT id, user_id, expires_at, used_at FROM email_tokens WHERE token_hash = ? AND user_id = ?'
       )
-      .get(sha256Hex(token), req.userId!) as
+      .get(hashEmailOTP(req.userId!, token, SESSION_SIGNING_SECRET), req.userId!) as
       | { id: number; user_id: number; expires_at: string; used_at: string | null }
       | undefined;
 
@@ -1555,9 +1613,9 @@ try {
       challengeId,
       expiresInSeconds: 90,
       instructions:
-        'Look at the camera, turn your head gently to one side, then return to center. Three frames will be sampled over 3 seconds.',
+        'Look directly at the camera for the first frame. Turn your head gently for the second frame, then return to center for the third frame.',
       notice:
-        'This prototype sequence check verifies frame timing and visual screening for trusted review; it does not establish certified biometric liveness alone.',
+        'This sequence checks face quality and head movement before local SFace comparison. It is a prototype liveness assessment, not certified anti-spoofing.',
     });
   });
 
@@ -1610,8 +1668,39 @@ try {
       return;
     }
 
-    const hashes = parsedFrames.map((f) => sha256Hex(f.buffer));
+    const hashes = parsedFrames.map(f => sha256Hex(f.buffer));
     const uniqueCount = new Set(hashes).size;
+
+    if (uniqueCount !== 3) {
+      res.status(422).json({
+        error: 'Duplicate camera frames detected. Please retry.'
+      });
+      return;
+    }
+
+    for (let i = 0; i < parsedFrames.length; i++) {
+      const assessment = await inspectFace(parsedFrames[i].buffer);
+
+      if (assessment.status !== 'passed') {
+        res.status(422).json({
+          error: `Camera frame ${i + 1}: ${assessment.reason}`
+        });
+        return;
+      }
+    }
+
+    const movementAssessment = await assessMovement(
+      parsedFrames.map(f => f.buffer)
+    );
+
+    if (movementAssessment.status !== 'passed') {
+      res.status(422).json({
+        error: movementAssessment.reason
+      });
+      return;
+    }
+
+
 
     const enrolled = db
       .prepare(
@@ -1632,45 +1721,112 @@ try {
       return;
     }
 
-    let status: 'review_required' | 'failed' = uniqueCount >= 2 ? 'review_required' : 'failed';
-    let confidence: number | null = null;
-    let message =
-      uniqueCount < 2
-        ? 'Insufficient frame variation across the 3 sampled frames.'
-        : enrolled.ai_biometric_consent === 1
-        ? 'Sequence recorded for trusted review. Real-time liveness requires reviewer audit.'
-        : 'Sequence recorded locally and queued for manual reviewer inspection (optional third-party Google Gemini biometric screening is disabled).';
-
-    if (uniqueCount >= 2 && enrolled.ai_biometric_consent === 1) {
-      try {
-        const refBuf = decryptBuffer(enrolled.encrypted_selfie, enrolled.iv, enrolled.auth_tag);
-        const aiRes = await screenFaceSimilarityWithAI(
-          refBuf.toString('base64'),
-          enrolled.mime,
-          parsedFrames[1].buffer.toString('base64'),
-          parsedFrames[1].mime
-        );
-        confidence = typeof aiRes.confidence === 'number' ? aiRes.confidence : null;
-        if (aiRes.result === 'no_match') {
-          status = 'failed';
-          message = `Visual screening did not match enrollment selfie: ${aiRes.reason}`;
-        } else {
-          status = 'review_required';
-          message = `Visual screening (${aiRes.result}): ${aiRes.reason}. Queued for trusted reviewer sign-off.`;
-        }
-      } catch {
-        status = 'review_required';
-        message = 'Sequence frames captured and queued for trusted reviewer inspection.';
-      }
+    if (req.body?.localBiometricConsent !== true) {
+      res.status(400).json({
+        error: 'Explicit local biometric comparison consent is required.'
+      });
+      return;
     }
+
+    let reference: Buffer;
+
+    try {
+      reference = decryptBuffer(
+        enrolled.encrypted_selfie,
+        enrolled.iv,
+        enrolled.auth_tag
+      );
+    } catch {
+      res.status(500).json({
+        error: 'Enrollment image could not be decrypted.'
+      });
+      return;
+    }
+
+    const similarities: number[] = [];
+
+    try {
+      for (const frame of parsedFrames) {
+        const result = await compareEnrolledFace(
+          reference.toString('base64'),
+          frame.buffer.toString('base64')
+        );
+
+        if (result.status !== 'compared') {
+          res.status(422).json({
+            error: 'Facial comparison could not be completed.'
+          });
+          return;
+        }
+
+        similarities.push(result.cosineSimilarity);
+      }
+    } finally {
+      reference.fill(0);
+    }
+
+    const threshold = Number(process.env.SFACE_COSINE_THRESHOLD);
+
+    const decision = evaluateBiometricVerification(
+      true,
+      similarities,
+      threshold
+    );
+
+    const status = decision.status;
+    const confidence: number | null = null;
+
+    const message =
+      status === 'verified'
+        ? 'Automatic biometric verification successful.'
+        : status === 'not_matched'
+        ? 'The enrolled photograph did not match all three live frames.'
+        : 'Automatic verification is unavailable or inconclusive.';
 
     db.prepare(
       `INSERT INTO liveness_sessions
        (user_id, session_key, status, confidence, verification_method, created_at, completed_at)
-       VALUES (?, ?, ?, ?, 'local_sequence', ?, ?)`
+       VALUES (?, ?, ?, ?, 'local_sequence_sface', ?, ?)`
     ).run(req.userId!, challengeId, status, confidence, row.issued_at, utcNow());
 
-    res.json({ status, confidence, message, user: getEnrollmentState(req.userId!) });
+    if (status === 'verified') {
+      db.prepare(
+        "UPDATE identity_enrollments SET status = 'biometric_verified' WHERE user_id = ?"
+      ).run(req.userId!);
+      // Automatically verify any photos uploaded before this point.
+      void reverifyUserPhotos(req.userId!);
+    }
+
+    res.json({ status, confidence, message, similarities, user: getEnrollmentState(req.userId!) });
+  });
+
+  // Automatic biometric verification readiness.
+  // Does not expose model thresholds or biometric data.
+  app.get('/api/identity/verification-readiness', requireAuth, (req: AuthedRequest, res) => {
+    const configuredValue = process.env.SFACE_COSINE_THRESHOLD?.trim();
+    const threshold = configuredValue ? Number(configuredValue) : NaN;
+
+    const automaticVerificationConfigured =
+      Number.isFinite(threshold) &&
+      threshold > 0 &&
+      threshold < 1;
+
+    const state = getEnrollmentState(req.userId!);
+
+    res.json({
+      engine: 'opencv_sface',
+      faceDetector: 'opencv_yunet',
+      verificationMode: 'automatic',
+      automaticVerificationConfigured,
+      emailVerified: state?.emailVerified ?? false,
+      enrollmentStatus: state?.selfieStatus ?? 'missing',
+      biometricVerified: state?.selfieStatus === 'biometric_verified',
+      livenessRequired: true,
+      cameraVerification: 'required_for_new_verification',
+      message: automaticVerificationConfigured
+        ? 'Automatic biometric verification is configured.'
+        : 'Automatic biometric verification requires threshold calibration.'
+    });
   });
 
   app.get('/api/verification-status', requireAuth, (req: AuthedRequest, res) => {
@@ -1680,22 +1836,14 @@ try {
          FROM liveness_sessions WHERE user_id = ? ORDER BY id DESC LIMIT 30`
       )
       .all(req.userId!);
-    const events = db
-      .prepare(
-        `SELECT e.id, e.session_id, e.reviewer_id, e.decision, e.reason, e.reviewed_at
-         FROM verification_review_events e
-         JOIN liveness_sessions l ON l.id = e.session_id
-         WHERE l.user_id = ? ORDER BY e.id DESC LIMIT 30`
-      )
-      .all(req.userId!);
-    res.json({ state: getEnrollmentState(req.userId!), assessments, reviewEvents: events });
+    res.json({ state: getEnrollmentState(req.userId!), assessments });
   });
 
   // --- Monitoring Photos (Encrypted + Optional Opt-In 1:1 Face Comparison) ---
   app.get('/api/photos', requireAuth, (req: AuthedRequest, res) => {
     const photos = db
       .prepare(
-        `SELECT id, label, status, reviewer_note, reviewed_at, match_result, match_reason, match_confidence, matched_at, created_at
+        `SELECT id, label, status, match_result, match_reason, match_confidence, matched_at, created_at
          FROM monitoring_photos WHERE user_id = ? ORDER BY id DESC`
       )
       .all(req.userId!);
@@ -1723,7 +1871,7 @@ try {
 
       const enrolled = db
         .prepare(
-          'SELECT encrypted_selfie, iv, auth_tag, mime, ai_biometric_consent FROM identity_enrollments WHERE user_id = ?'
+          'SELECT encrypted_selfie, iv, auth_tag, mime, status, ai_biometric_consent FROM identity_enrollments WHERE user_id = ?'
         )
         .get(req.userId!) as
         | {
@@ -1731,18 +1879,25 @@ try {
             iv: Uint8Array;
             auth_tag: Uint8Array;
             mime: string;
+            status: string;
             ai_biometric_consent: number;
           }
         | undefined;
 
-      let matchResult = 'not_checked';
+      let matchResult: string = 'inconclusive';
       let matchReason =
-        'Third-party Google Gemini biometric screening is disabled (opt-in required). Photo encrypted locally and queued for manual reviewer inspection.';
+        'Automatic photo verification needs your account to pass biometric (liveness) verification first. This photo will be verified automatically once that is done.';
       let matchConfidence: number | null = null;
+      let photoStatus: 'verified' | 'rejected' | 'inconclusive' = 'inconclusive';
 
-      if (enrolled && enrolled.ai_biometric_consent === 1) {
-        matchResult = 'inconclusive';
-        matchReason = 'AI visual screening unavailable; manual review required.';
+      if (enrolled?.status === 'biometric_verified') {
+        // Automatic local verification against the biometrically verified selfie.
+        const local = await localPhotoMatch(enrolled, buffer);
+        matchResult = local.matchResult;
+        matchReason = local.matchReason;
+        photoStatus = photoStatusFor(local.matchResult);
+      } else if (enrolled && enrolled.ai_biometric_consent === 1) {
+        // Optional opt-in advisory screening. It never marks a photo as verified.
         try {
           const refBuf = decryptBuffer(enrolled.encrypted_selfie, enrolled.iv, enrolled.auth_tag);
           const ai = await screenFaceSimilarityWithAI(
@@ -1756,11 +1911,10 @@ try {
           }
           const baseReason = String(ai.reason || 'Visual screening completed.');
           const anomalyNote = ai.visualAnomalyNote ? ` Visual anomaly note: ${String(ai.visualAnomalyNote)}` : '';
-          matchReason = `${baseReason}${anomalyNote}`.slice(0, 400);
+          matchReason = `Advisory only; not verification. ${baseReason}${anomalyNote}`.slice(0, 400);
           matchConfidence = typeof ai.confidence === 'number' ? ai.confidence : null;
         } catch {
-          matchResult = 'inconclusive';
-          matchReason = 'Automated visual screening unavailable; queued for manual ownership review.';
+          // keep the default message
         }
       }
 
@@ -1768,7 +1922,7 @@ try {
         .prepare(
           `INSERT INTO monitoring_photos
            (user_id, encrypted_image, iv, auth_tag, mime, sha256, label, status, match_result, match_reason, match_confidence, matched_at, created_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, 'pending_review', ?, ?, ?, ?, ?)`
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
         )
         .run(
           req.userId!,
@@ -1778,6 +1932,7 @@ try {
           mime,
           hash,
           label,
+          photoStatus,
           matchResult,
           matchReason,
           matchConfidence,
@@ -1820,284 +1975,213 @@ try {
     res.json({ ok: true });
   });
 
-  // --- Reviewer Audit Console (Hardened First-Run Claim, Brute-Force Lockout, Revocable Sessions, Backups) ---
-  app.get('/api/reviewer/status', (_req, res) => {
-    res.json(isReviewerConfigured());
+
+  // --- User-owned identity identifiers and authorized public image discovery ---
+  app.get('/api/identity-assets', requireAuth, (req: AuthedRequest, res) => {
+    const assets = db.prepare(
+      `SELECT id, asset_type AS type, value, authorized, authorization_at, created_at, updated_at
+       FROM identity_assets WHERE user_id = ? ORDER BY created_at DESC, id DESC`
+    ).all(req.userId!);
+    res.json({ assets });
   });
 
-  app.post('/api/reviewer/claim', reviewerClaimLimiter, (req, res) => {
-    const status = isReviewerConfigured();
-    if (status.configured) {
-      res.status(409).json({ error: 'Reviewer passcode is already configured.' });
-      return;
-    }
-
-    const bootstrapEnv = process.env.REVIEWER_BOOTSTRAP_TOKEN?.trim();
-    if (bootstrapEnv) {
-      const providedBootstrap = String(
-        req.body?.bootstrapToken || req.headers['x-reviewer-bootstrap-token'] || ''
-      ).trim();
-      const a = Buffer.from(providedBootstrap);
-      const b = Buffer.from(bootstrapEnv);
-      if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
-        res.status(403).json({ error: 'Valid server bootstrap token is required to claim reviewer access.' });
+  app.post('/api/identity-assets', requireAuth, (req: AuthedRequest, res) => {
+    try {
+      if (req.body?.authorized !== true) {
+        res.status(400).json({ error: 'Confirm that this identifier belongs to you or that you are explicitly authorized to monitor it.' });
         return;
       }
-    }
-
-    const passcode = String(req.body?.passcode || '').trim();
-    if (passcode.length < 12) {
-      res.status(400).json({ error: 'Reviewer passcode must be at least 12 characters.' });
-      return;
-    }
-
-    const ins = db
-      .prepare('INSERT OR IGNORE INTO reviewer_config (id, passcode_hash, claimed_at) VALUES (1, ?, ?)')
-      .run(hashSecret(passcode), utcNow());
-    if (Number(ins.changes) !== 1) {
-      res.status(409).json({ error: 'Reviewer passcode was already claimed.' });
-      return;
-    }
-
-    res.json({ reviewerToken: issueReviewerToken(), configured: true });
-  });
-
-  app.post('/api/reviewer/unlock', (req, res) => {
-    const clientIp = getClientIp(req);
-    const lockBucket = `reviewer_unlock:${clientIp}`;
-    const check = checkAndConsumeRateLimit({
-      bucket: lockBucket,
-      maxAttempts: 5,
-      windowMs: 15 * 60 * 1000,
-      lockDurationMs: 15 * 60 * 1000,
-      increment: false,
-    });
-    if (!check.allowed) {
-      res.setHeader('Retry-After', String(check.retryAfterSeconds));
-      res.status(429).json({
-        error: `Too many failed reviewer unlock attempts. Try again in ${check.retryAfterSeconds} second(s).`,
-        retryAfterSeconds: check.retryAfterSeconds,
-      });
-      return;
-    }
-
-    const passcode = String(req.body?.passcode || '').trim();
-    const envPass = process.env.REVIEWER_PASSCODE?.trim();
-    let authorized = false;
-
-    if (envPass) {
-      const a = Buffer.from(passcode);
-      const b = Buffer.from(envPass);
-      authorized = a.length === b.length && crypto.timingSafeEqual(a, b);
-    } else {
-      const row = db.prepare('SELECT passcode_hash FROM reviewer_config WHERE id = 1').get() as
-        | { passcode_hash: string }
-        | undefined;
-      authorized = Boolean(row && verifySecret(passcode, row.passcode_hash));
-    }
-
-    if (!authorized) {
-      const consumed = checkAndConsumeRateLimit({
-        bucket: lockBucket,
-        maxAttempts: 5,
-        windowMs: 15 * 60 * 1000,
-        lockDurationMs: 15 * 60 * 1000,
-        increment: true,
-      });
-      if (!consumed.allowed) {
-        res.setHeader('Retry-After', String(consumed.retryAfterSeconds));
-        res.status(429).json({
-          error: `Too many failed reviewer unlock attempts. Locked for ${consumed.retryAfterSeconds} second(s).`,
-          retryAfterSeconds: consumed.retryAfterSeconds,
-        });
+      const currentCount = db.prepare(
+        'SELECT COUNT(*) AS count FROM identity_assets WHERE user_id = ?'
+      ).get(req.userId!) as { count: number };
+      if (currentCount.count >= 50) {
+        res.status(429).json({ error: 'Identity identifier limit (50) reached. Delete an existing identifier first.' });
         return;
       }
-      res.status(401).json({ error: 'Invalid reviewer passcode.' });
-      return;
+      const normalized = normalizeIdentityAsset(req.body?.type, req.body?.value);
+      const now = utcNow();
+      const result = db.prepare(
+        `INSERT INTO identity_assets
+         (user_id, asset_type, value, normalized_value, authorized, authorization_at, created_at, updated_at)
+         VALUES (?, ?, ?, ?, 1, ?, ?, ?)`
+      ).run(req.userId!, normalized.type, normalized.value, normalized.normalizedValue, now, now, now);
+      res.status(201).json({
+        asset: {
+          id: Number(result.lastInsertRowid),
+          type: normalized.type,
+          value: normalized.value,
+          authorized: 1,
+          authorization_at: now,
+          created_at: now,
+          updated_at: now,
+        },
+      });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Could not save identity identifier.';
+      if (/UNIQUE constraint failed/i.test(message)) {
+        res.status(409).json({ error: 'This identifier is already saved in your identity profile.' });
+        return;
+      }
+      res.status(400).json({ error: message });
     }
-
-    resetRateLimitBucket(lockBucket);
-    res.json({ reviewerToken: issueReviewerToken() });
   });
 
-  app.post('/api/reviewer/lock', (req, res) => {
-    const token = String(req.headers['x-reviewer-token'] || '');
-    if (token) {
-      db.prepare('DELETE FROM reviewer_sessions WHERE token_hash = ?').run(sha256Hex(token));
+  app.delete('/api/identity-assets/:id', requireAuth, (req: AuthedRequest, res) => {
+    const id = Number(req.params.id);
+    if (!Number.isSafeInteger(id) || id < 1) {
+      res.status(400).json({ error: 'Invalid identity identifier.' });
+      return;
+    }
+    const result = db.prepare(
+      'DELETE FROM identity_assets WHERE id = ? AND user_id = ?'
+    ).run(id, req.userId!);
+    if (!result.changes) {
+      res.status(404).json({ error: 'Identity identifier not found.' });
+      return;
     }
     res.json({ ok: true });
   });
 
-  app.get('/api/reviewer/queue', requireReviewer, (_req, res) => {
-    const enrollments = db
-      .prepare(
-        `SELECT e.user_id, u.name, u.email, u.email_verified_at, e.consent_at, e.status, e.reviewed_at, e.reviewer_note, e.ai_biometric_consent
-         FROM identity_enrollments e
-         JOIN users u ON u.id = e.user_id
-         ORDER BY CASE WHEN e.status = 'pending_review' THEN 0 ELSE 1 END, e.consent_at DESC`
-      )
-      .all();
-    const photos = db
-      .prepare(
-        `SELECT p.id, p.user_id, u.name AS user_name, p.label, p.status, p.match_result, p.match_reason, p.match_confidence, p.created_at
-         FROM monitoring_photos p
-         JOIN users u ON u.id = p.user_id
-         ORDER BY CASE WHEN p.status = 'pending_review' THEN 0 ELSE 1 END, p.created_at DESC`
-      )
-      .all();
-    const assessments = db
-      .prepare(
-        `SELECT l.id, l.user_id, u.name AS user_name, l.status, l.confidence, l.verification_method, l.created_at, l.completed_at
-         FROM liveness_sessions l
-         JOIN users u ON u.id = l.user_id
-         ORDER BY l.id DESC LIMIT 30`
-      )
-      .all();
-    res.json({ enrollments, photos, assessments });
+  app.get('/api/image-discovery/results', requireAuth, (req: AuthedRequest, res) => {
+    const results = db.prepare(
+      `SELECT r.id, r.run_id, r.asset_id, r.image_url, r.source_url, r.title,
+              r.snippet, r.thumbnail_url, r.created_at,
+              a.asset_type AS identifier_type, a.value AS identifier_value
+       FROM image_discovery_results r
+       LEFT JOIN identity_assets a ON a.id = r.asset_id AND a.user_id = r.user_id
+       WHERE r.user_id = ? ORDER BY r.created_at DESC, r.id DESC LIMIT 100`
+    ).all(req.userId!);
+    const runs = db.prepare(
+      `SELECT id, provider, status, result_count, message, created_at
+       FROM image_discovery_runs WHERE user_id = ? ORDER BY id DESC LIMIT 20`
+    ).all(req.userId!);
+    res.json({ results, runs });
   });
 
-  app.get('/api/reviewer/photo/:kind/:id', requireReviewer, (req, res) => {
-    const { kind, id } = req.params;
-    if (kind === 'identity') {
-      const row = db
-        .prepare('SELECT encrypted_selfie, iv, auth_tag, mime FROM identity_enrollments WHERE user_id = ?')
-        .get(Number(id)) as
-        | { encrypted_selfie: Uint8Array; iv: Uint8Array; auth_tag: Uint8Array; mime: string }
-        | undefined;
-      if (!row) {
-        res.status(404).end();
-        return;
-      }
-      res.setHeader('Content-Type', row.mime || 'image/jpeg');
-      res.send(decryptBuffer(row.encrypted_selfie, row.iv, row.auth_tag));
-      return;
-    }
-    if (kind === 'photo') {
-      const row = db
-        .prepare('SELECT encrypted_image, iv, auth_tag, mime FROM monitoring_photos WHERE id = ?')
-        .get(Number(id)) as
-        | { encrypted_image: Uint8Array; iv: Uint8Array; auth_tag: Uint8Array; mime: string }
-        | undefined;
-      if (!row) {
-        res.status(404).end();
-        return;
-      }
-      res.setHeader('Content-Type', row.mime || 'image/jpeg');
-      res.send(decryptBuffer(row.encrypted_image, row.iv, row.auth_tag));
-      return;
-    }
-    res.status(400).end();
-  });
-
-  app.post('/api/reviewer/decide', requireReviewer, (req, res) => {
-    const targetType = String(req.body?.targetType || '');
-    const targetId = Number(req.body?.targetId);
-    const decision = String(req.body?.decision || '');
-    const reason = String(req.body?.reason || '').trim().slice(0, 400);
-    const reviewerId = String(req.body?.reviewerId || 'Trusted Reviewer').trim().slice(0, 80);
-
-    if (!reason) {
-      res.status(400).json({ error: 'A review reason is required.' });
+  app.post('/api/image-discovery/run', requireAuth, async (req: AuthedRequest, res) => {
+    if (req.body?.authorized !== true) {
+      res.status(400).json({ error: 'Explicit authorization is required before searching public image results.' });
       return;
     }
 
-    const now = utcNow();
-    if (targetType === 'identity') {
-      if (decision !== 'approved' && decision !== 'rejected') {
-        res.status(400).json({ error: 'Invalid decision for identity enrollment.' });
-        return;
-      }
-      db.prepare(
-        'UPDATE identity_enrollments SET status = ?, reviewed_at = ?, reviewer_note = ? WHERE user_id = ?'
-      ).run(decision, now, reason, targetId);
-      db.prepare('INSERT INTO notifications (user_id, body, created_at) VALUES (?, ?, ?)').run(
-        targetId,
-        `Identity enrollment marked "${decision}" by ${reviewerId}: ${reason}`,
-        now
-      );
-      res.json({ ok: true });
+    const gate = db.prepare(
+      `SELECT u.email_verified_at, e.status AS selfie_status
+       FROM users u LEFT JOIN identity_enrollments e ON e.user_id = u.id
+       WHERE u.id = ?`
+    ).get(req.userId!) as { email_verified_at: string | null; selfie_status: string | null } | undefined;
+    if (!gate?.email_verified_at || gate.selfie_status !== 'biometric_verified') {
+      res.status(403).json({ error: 'Verify your email and complete local biometric enrollment before image discovery.' });
       return;
     }
 
-    if (targetType === 'photo') {
-      if (decision !== 'approved' && decision !== 'rejected') {
-        res.status(400).json({ error: 'Invalid decision for monitoring photo.' });
-        return;
-      }
-      db.prepare(
-        'UPDATE monitoring_photos SET status = ?, reviewed_at = ?, reviewer_note = ? WHERE id = ?'
-      ).run(decision, now, reason, targetId);
-      res.json({ ok: true });
-      return;
-    }
-
-    if (targetType === 'assessment') {
-      if (!['needs_more_evidence', 'screening_accepted', 'screening_rejected'].includes(decision)) {
-        res.status(400).json({ error: 'Invalid assessment review decision.' });
-        return;
-      }
-      db.prepare(
-        'INSERT INTO verification_review_events (session_id, reviewer_id, decision, reason, reviewed_at) VALUES (?, ?, ?, ?, ?)'
-      ).run(targetId, reviewerId, decision, reason, now);
-      res.json({ ok: true });
-      return;
-    }
-
-    res.status(400).json({ error: 'Unknown review target type.' });
-  });
-
-  // --- Encrypted Database Backup & Restoration (Reviewer-Authenticated) ---
-  app.post('/api/reviewer/backup/export', requireReviewer, (req, res) => {
-    try {
-      const passphrase = String(req.body?.passphrase || '');
-      const backup = createEncryptedBackup(passphrase);
-      const stamp = backup.createdAt.replace(/[:]/g, '-');
-      res.setHeader('Content-Type', 'application/octet-stream');
-      res.setHeader(
-        'Content-Disposition',
-        `attachment; filename="privacy-monitor-backup-${stamp}.pmbackup"`
-      );
-      res.setHeader('X-Backup-Sha256', backup.dbSha256);
-      res.send(backup.archiveBuffer);
-    } catch (err) {
-      res.status(400).json({ error: err instanceof Error ? err.message : 'Backup export failed.' });
-    }
-  });
-
-  app.post('/api/reviewer/backup/verify', requireReviewer, (req, res) => {
-    try {
-      const passphrase = String(req.body?.passphrase || '');
-      const backupBase64 = String(req.body?.backupBase64 || '');
-      if (!backupBase64) {
-        res.status(400).json({ error: 'Backup file payload is required.' });
-        return;
-      }
-      const buf = Buffer.from(backupBase64, 'base64');
-      const verified = decryptAndValidateBackup(buf, passphrase);
-      res.json({
-        valid: true,
-        createdAt: verified.createdAt,
-        dbSha256: verified.dbSha256,
-        tableCounts: verified.tableCounts,
+    const apiKey = process.env.GOOGLE_API_KEY?.trim();
+    const engineId = process.env.GOOGLE_CSE_ID?.trim();
+    if (!apiKey || !engineId) {
+      res.status(503).json({
+        error: 'Image discovery is unavailable: configure GOOGLE_API_KEY and GOOGLE_CSE_ID. No search was performed.',
+        providerStatus: 'unavailable',
       });
-    } catch (err) {
-      res.status(400).json({ error: err instanceof Error ? err.message : 'Backup verification failed.' });
+      return;
     }
-  });
 
-  app.post('/api/reviewer/backup/restore', requireReviewer, (req, res) => {
+    const requestedIds = Array.isArray(req.body?.assetIds)
+      ? req.body.assetIds.slice(0, 3).map((id: unknown) => Number(id))
+      : [];
+    if (!requestedIds.length || requestedIds.some((id: number) => !Number.isSafeInteger(id) || id < 1)) {
+      res.status(400).json({ error: 'Select one to three saved identity identifiers.' });
+      return;
+    }
+
+    const bucket = `image-discovery:${req.userId}`;
+    const rate = checkAndConsumeRateLimit({
+      bucket,
+      maxAttempts: 3,
+      windowMs: 60 * 60 * 1000,
+      lockDurationMs: 60 * 60 * 1000,
+      increment: true,
+    });
+    if (!rate.allowed) {
+      res.setHeader('Retry-After', String(rate.retryAfterSeconds));
+      res.status(429).json({ error: 'Image discovery rate limit reached. Try again later.' });
+      return;
+    }
+
     try {
-      const passphrase = String(req.body?.passphrase || '');
-      const backupBase64 = String(req.body?.backupBase64 || '');
-      if (!backupBase64) {
-        res.status(400).json({ error: 'Backup file payload is required.' });
+      const placeholders = requestedIds.map(() => '?').join(',');
+      const assets = db.prepare(
+        `SELECT id, asset_type, value FROM identity_assets
+         WHERE user_id = ? AND authorized = 1 AND id IN (${placeholders})
+         ORDER BY id ASC`
+      ).all(req.userId!, ...requestedIds) as Array<{ id: number; asset_type: string; value: string }>;
+      if (assets.length !== requestedIds.length) {
+        res.status(403).json({ error: 'One or more selected identifiers are missing or not authorized for this account.' });
         return;
       }
-      const buf = Buffer.from(backupBase64, 'base64');
-      const restored = restoreEncryptedBackupLive(buf, passphrase);
-      res.json({ ok: true, ...restored });
-    } catch (err) {
-      res.status(400).json({ error: err instanceof Error ? err.message : 'Backup restoration failed.' });
+
+      const query = buildImageSearchQuery(assets.map((asset) => asset.value));
+      const url = new URL('https://www.googleapis.com/customsearch/v1');
+      url.searchParams.set('key', apiKey);
+      url.searchParams.set('cx', engineId);
+      url.searchParams.set('q', query);
+      url.searchParams.set('searchType', 'image');
+      url.searchParams.set('num', '10');
+
+      const response = await fetch(url, {
+        headers: { Accept: 'application/json' },
+        signal: AbortSignal.timeout(15000),
+      });
+      if (response.status === 429 || response.status === 403) {
+        res.status(503).json({ error: 'Google image search quota or access limit reached.', providerStatus: 'rate_limited' });
+        return;
+      }
+      if (!response.ok) {
+        res.status(502).json({ error: `Google image search returned HTTP ${response.status}.`, providerStatus: 'error' });
+        return;
+      }
+
+      const payload = await response.json() as {
+        items?: Array<{
+          title?: string;
+          link?: string;
+          snippet?: string;
+          image?: { contextLink?: string; thumbnailLink?: string };
+        }>;
+      };
+      const now = utcNow();
+      const run = db.prepare(
+        `INSERT INTO image_discovery_runs (user_id, provider, query, status, result_count, message, created_at)
+         VALUES (?, 'google_custom_search_images', ?, 'completed', 0, '', ?)`
+      ).run(req.userId!, query, now);
+      const runId = Number(run.lastInsertRowid);
+      const insert = db.prepare(
+        `INSERT OR IGNORE INTO image_discovery_results
+         (user_id, run_id, asset_id, image_url, source_url, title, snippet, thumbnail_url, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      );
+      let count = 0;
+      for (const item of (payload.items || []).slice(0, 10)) {
+        const imageUrl = String(item.link || '');
+        const sourceUrl = String(item.image?.contextLink || '');
+        const thumbnailUrl = String(item.image?.thumbnailLink || '');
+        if (!/^https:\/\//i.test(imageUrl) || !/^https:\/\//i.test(sourceUrl)) continue;
+        const result = insert.run(
+          req.userId!, runId, null, imageUrl, sourceUrl,
+          String(item.title || '').slice(0, 220),
+          String(item.snippet || '').slice(0, 700),
+          /^https:\/\//i.test(thumbnailUrl) ? thumbnailUrl : '',
+          now
+        );
+        count += Number(result.changes);
+      }
+      const message = count
+        ? `Google Programmable Search returned ${count} public image result(s). Results are possible matches, not proof of identity or misuse.`
+        : 'The configured provider returned no new usable public image results.';
+      db.prepare('UPDATE image_discovery_runs SET result_count = ?, message = ? WHERE id = ? AND user_id = ?')
+        .run(count, message, runId, req.userId!);
+      res.json({ ok: true, runId, resultCount: count, message, provider: 'Google Programmable Search Images' });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Image discovery failed.';
+      res.status(502).json({ error: message, providerStatus: 'error' });
     }
   });
 
@@ -2211,20 +2295,23 @@ try {
     ).run(req.userId!, normC, normS, normR, now);
 
     const rows = db
-      .prepare('SELECT id, confidence, severity, recency_score FROM findings WHERE user_id = ?')
+      .prepare('SELECT id, confidence, severity, recency_score, verification_status FROM findings WHERE user_id = ?')
       .all(req.userId!) as Array<{
       id: number;
       confidence: number;
       severity: number;
       recency_score: number;
+      verification_status: string;
     }>;
     const upd = db.prepare('UPDATE findings SET priority = ? WHERE id = ? AND user_id = ?');
     for (const f of rows) {
-      const p = computePriority(f.confidence, f.severity, f.recency_score, {
-        confidence_weight: normC,
-        severity_weight: normS,
-        recency_weight: normR,
-      });
+      const p = f.verification_status === 'Verified Match'
+        ? computePriority(f.confidence, f.severity, f.recency_score, {
+            confidence_weight: normC,
+            severity_weight: normS,
+            recency_weight: normR,
+          })
+        : 0;
       upd.run(p, f.id, req.userId!);
     }
 
@@ -2456,7 +2543,7 @@ try {
       'SELECT id, verification_status FROM findings WHERE id = ? AND user_id = ?'
     );
     const updStmt = db.prepare(
-      'UPDATE findings SET verification_status = ?, user_verified = ?, review_note = ?, reviewed_at = ? WHERE id = ? AND user_id = ?'
+      `UPDATE findings SET           verification_status = ?1,           user_verified = ?2,           review_note = ?3,           reviewed_at = ?4,           priority = CASE             WHEN ?1 = 'Verified Match' THEN ROUND(               confidence * COALESCE(                 (SELECT confidence_weight FROM priority_weights                  WHERE user_id = findings.user_id), 0.45               ) +               severity * COALESCE(                 (SELECT severity_weight FROM priority_weights                  WHERE user_id = findings.user_id), 0.35               ) +               recency_score * COALESCE(                 (SELECT recency_weight FROM priority_weights                  WHERE user_id = findings.user_id), 0.20               ), 3             )             ELSE 0           END           WHERE id = ?5 AND user_id = ?6`
     );
     const evtStmt = db.prepare(
       `INSERT INTO finding_review_events (finding_id, user_id, previous_status, new_status, note, reviewed_at)
@@ -2522,7 +2609,7 @@ try {
     db.exec('BEGIN;');
     try {
       db.prepare(
-        'UPDATE findings SET verification_status = ?, user_verified = ?, review_note = ?, reviewed_at = ? WHERE id = ? AND user_id = ?'
+        `UPDATE findings SET           verification_status = ?1,           user_verified = ?2,           review_note = ?3,           reviewed_at = ?4,           priority = CASE             WHEN ?1 = 'Verified Match' THEN ROUND(               confidence * COALESCE(                 (SELECT confidence_weight FROM priority_weights                  WHERE user_id = findings.user_id), 0.45               ) +               severity * COALESCE(                 (SELECT severity_weight FROM priority_weights                  WHERE user_id = findings.user_id), 0.35               ) +               recency_score * COALESCE(                 (SELECT recency_weight FROM priority_weights                  WHERE user_id = findings.user_id), 0.20               ), 3             )             ELSE 0           END           WHERE id = ?5 AND user_id = ?6`
       ).run(verificationStatus, verifiedBit, nextNote, now, findingId, req.userId!);
       db.prepare(
         `INSERT INTO finding_review_events (finding_id, user_id, previous_status, new_status, note, reviewed_at)
@@ -2773,6 +2860,11 @@ try {
       term,
       googleUrl: `https://www.google.com/search?q=${encodeURIComponent(`"${term}"`)}`,
       duckDuckGoUrl: `https://duckduckgo.com/?q=${encodeURIComponent(`"${term}"`)}`,
+      // Public pages only; the platforms' own people search needs a login.
+      platformUrls: SOCIAL_PLATFORMS.map((platform) => ({
+        platform: platform.label,
+        url: `https://www.google.com/search?q=${encodeURIComponent(`site:${platform.domain} "${term}"`)}`,
+      })),
     }));
     res.json({ links, guides: RESPONSE_GUIDES });
   });
@@ -3051,7 +3143,12 @@ try {
     }
     const plain = decryptBuffer(ev.encrypted, ev.iv, ev.auth_tag);
     res.setHeader('Content-Type', ev.mime);
-    res.setHeader('Content-Disposition', `attachment; filename="${ev.name.replace(/"/g, '')}"`);
+    const safeName = ev.name.replace(/[\\/"\x00-\x1f\x7f]/g, '_') || 'evidence';
+    const asciiName = safeName.replace(/[^\x20-\x7e]/g, '_');
+    res.setHeader(
+      'Content-Disposition',
+      `attachment; filename="${asciiName}"; filename*=UTF-8''${encodeURIComponent(safeName)}`
+    );
     res.send(plain);
   });
 
@@ -3100,6 +3197,19 @@ try {
     db.prepare('DELETE FROM users WHERE id = ?').run(req.userId!);
     res.json({ ok: true });
   });
+
+  // Photos left inconclusive (e.g. uploaded before biometric verification) are
+  // re-verified automatically in the background for already verified accounts.
+  if (process.env.DISABLE_PHOTO_REVERIFY !== 'true') {
+    const verifiedUsers = db
+      .prepare(
+        `SELECT DISTINCT e.user_id FROM identity_enrollments e
+         JOIN monitoring_photos p ON p.user_id = e.user_id
+         WHERE e.status = 'biometric_verified' AND p.status = 'inconclusive'`
+      )
+      .all() as Array<{ user_id: number }>;
+    for (const row of verifiedUsers) void reverifyUserPhotos(row.user_id);
+  }
 
   // --- Vite / Static Serving ---
   if (!options?.skipVite) {

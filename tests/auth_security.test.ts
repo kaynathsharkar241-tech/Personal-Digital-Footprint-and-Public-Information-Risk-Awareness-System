@@ -1,4 +1,7 @@
 import assert from 'node:assert/strict';
+import { installEmailMock, getDeliveredOTP } from './emailMock.ts';
+
+let restoreEmailMock: (() => void) | null = null;
 import fs from 'node:fs';
 import path from 'node:path';
 import { after, before, describe, it } from 'node:test';
@@ -8,16 +11,18 @@ import {
   cleanupTestInstance,
   makeValidPngBuffer,
   makeValidPngDataUrl,
+  markBiometricVerified,
   startIsolatedServer,
 } from './helpers.ts';
 
 let baseUrl = '';
 let closeServer: (() => Promise<void>) | null = null;
 
-describe('Security, Authentication, Encryption, Reviewer & Consent Tests', () => {
+describe('Security, Authentication, Encryption & Consent Tests', () => {
   before(async () => {
     const { DB_PATH } = await import('../server/db.ts');
     assert.ok(DB_PATH.startsWith(TEST_INSTANCE_DIR), 'Test must never touch live instance DB');
+    restoreEmailMock = installEmailMock();
     const srv = await startIsolatedServer(false);
     baseUrl = srv.baseUrl;
     closeServer = srv.close;
@@ -25,6 +30,7 @@ describe('Security, Authentication, Encryption, Reviewer & Consent Tests', () =>
 
   after(async () => {
     if (closeServer) await closeServer();
+    restoreEmailMock?.();
     cleanupTestInstance();
   });
 
@@ -79,7 +85,9 @@ describe('Security, Authentication, Encryption, Reviewer & Consent Tests', () =>
     assert.equal(regA.status, 201);
     const tokenA = regA.data.token as string;
     const recoveryCodesA = regA.data.recoveryCodes as string[];
-    const verifyTokenA = regA.data.previewVerificationToken as string;
+    const verifyTokenA = getDeliveredOTP('alice@example.org');
+    assert.match(verifyTokenA, /^\d{6}$/);
+    assert.equal(regA.data.previewVerificationToken, undefined);
     assert.equal(recoveryCodesA.length, 8);
     assert.equal(regA.data.user.aiBiometricConsent, false);
 
@@ -152,7 +160,7 @@ describe('Security, Authentication, Encryption, Reviewer & Consent Tests', () =>
     });
     assert.equal(photoUpload.status, 201);
     assert.equal(photoUpload.data.aiScreeningUsed, false);
-    assert.equal(photoUpload.data.matchResult, 'not_checked');
+    assert.equal(photoUpload.data.matchResult, 'inconclusive');
 
     const photoFetch = await apiFetch(baseUrl, `/api/photos/${photoUpload.data.id}/image`, {
       token: tokenA,
@@ -256,99 +264,31 @@ describe('Security, Authentication, Encryption, Reviewer & Consent Tests', () =>
     assert.ok(Number(locked.headers.get('retry-after')) >= 1);
   });
 
-  it('hardens reviewer claim, enforces brute-force lockout, supports revocable lock, and unlocks live scans', async () => {
-    process.env.REVIEWER_BOOTSTRAP_TOKEN = 'bootstrap-secret-987654';
-
-    // Short passcode rejected
-    const weakClaim = await apiFetch(baseUrl, '/api/reviewer/claim', {
-      method: 'POST',
-      body: { passcode: 'short123', bootstrapToken: 'bootstrap-secret-987654' },
-    });
-    assert.equal(weakClaim.status, 400);
-
-    // Wrong bootstrap token rejected
-    const badBoot = await apiFetch(baseUrl, '/api/reviewer/claim', {
-      method: 'POST',
-      body: { passcode: 'StrongReviewer#2026', bootstrapToken: 'wrong-token' },
-    });
-    assert.equal(badBoot.status, 403);
-
-    // Valid first-run claim succeeds
-    const validClaim = await apiFetch(baseUrl, '/api/reviewer/claim', {
-      method: 'POST',
-      body: { passcode: 'StrongReviewer#2026', bootstrapToken: 'bootstrap-secret-987654' },
-    });
-    assert.equal(validClaim.status, 200);
-    const revTok1 = validClaim.data.reviewerToken as string;
-
-    // Second claim must fail with 409
-    const secondClaim = await apiFetch(baseUrl, '/api/reviewer/claim', {
-      method: 'POST',
-      body: { passcode: 'AnotherPasscode#2026', bootstrapToken: 'bootstrap-secret-987654' },
-    });
-    assert.equal(secondClaim.status, 409);
-
-    delete process.env.REVIEWER_BOOTSTRAP_TOKEN;
-
-    // Lock console revokes token server-side
-    const queueOk = await apiFetch(baseUrl, '/api/reviewer/queue', { reviewerToken: revTok1 });
-    assert.equal(queueOk.status, 200);
-
-    const lockRes = await apiFetch(baseUrl, '/api/reviewer/lock', {
-      method: 'POST',
-      reviewerToken: revTok1,
-    });
-    assert.equal(lockRes.status, 200);
-
-    const queueAfterLock = await apiFetch(baseUrl, '/api/reviewer/queue', {
-      reviewerToken: revTok1,
-    });
-    assert.equal(queueAfterLock.status, 403);
-
-    // 5 failed reviewer unlocks trigger 429 lockout
-    for (let i = 0; i < 5; i++) {
-      const badUnlock = await apiFetch(baseUrl, '/api/reviewer/unlock', {
-        method: 'POST',
-        body: { passcode: `wrong-${i}` },
-      });
-      assert.equal(badUnlock.status, 401);
+  it('has no reviewer console and unlocks live scans only after automatic biometric verification', async () => {
+    // The manual reviewer endpoints no longer exist.
+    for (const route of ['/api/reviewer/claim', '/api/reviewer/unlock', '/api/reviewer/queue', '/api/reviewer/decide', '/api/reviewer/backup/export']) {
+      const res = await apiFetch(baseUrl, route, { method: 'POST', body: { passcode: 'StrongReviewer#2026' } });
+      assert.notEqual(res.status, 200, `${route} must not exist`);
+      assert.ok(res.status === 404 || res.status === 401, `${route} returned ${res.status}`);
     }
-    const revLocked = await apiFetch(baseUrl, '/api/reviewer/unlock', {
-      method: 'POST',
-      body: { passcode: 'StrongReviewer#2026' },
-    });
-    assert.equal(revLocked.status, 429);
 
-    // Reset rate limit bucket directly to verify clean unlock + identity approval workflow
-    const { resetRateLimitBucket } = await import('../server/security.ts');
-    resetRateLimitBucket('reviewer_unlock:127.0.0.1');
-    const cleanUnlock = await apiFetch(baseUrl, '/api/reviewer/unlock', {
-      method: 'POST',
-      body: { passcode: 'StrongReviewer#2026' },
-    });
-    assert.equal(cleanUnlock.status, 200);
-    const revTok2 = cleanUnlock.data.reviewerToken as string;
-
-    // Approve Alice (user_id = 1)
-    const decide = await apiFetch(baseUrl, '/api/reviewer/decide', {
-      method: 'POST',
-      reviewerToken: revTok2,
-      body: {
-        targetType: 'identity',
-        targetId: 1,
-        decision: 'approved',
-        reason: 'Verified test identity enrollment',
-      },
-    });
-    assert.equal(decide.status, 200);
-
-    // Check Alice now has liveScanReady = true
-    const aliceLogin = await apiFetch(baseUrl, '/api/auth/login', {
+    // A freshly registered account is waiting for automatic biometric verification, not a human.
+    const before = await apiFetch(baseUrl, '/api/auth/login', {
       method: 'POST',
       body: { email: 'alice@example.org', method: 'password', secret: 'StrongPassword#2026!' },
     });
-    assert.equal(aliceLogin.status, 200);
-    assert.equal(aliceLogin.data.user.liveScanReady, true);
+    assert.equal(before.status, 200);
+    assert.equal(before.data.user.selfieStatus, 'pending_biometric');
+    assert.equal(before.data.user.liveScanReady, false);
+
+    // Once the automatic liveness + SFace decision records biometric_verified, scans unlock.
+    await markBiometricVerified('alice@example.org');
+    const after = await apiFetch(baseUrl, '/api/auth/login', {
+      method: 'POST',
+      body: { email: 'alice@example.org', method: 'password', secret: 'StrongPassword#2026!' },
+    });
+    assert.equal(after.status, 200);
+    assert.equal(after.data.user.liveScanReady, true);
   });
 
   it('cascades account deletion across all encrypted tables and invalidates sessions', async () => {

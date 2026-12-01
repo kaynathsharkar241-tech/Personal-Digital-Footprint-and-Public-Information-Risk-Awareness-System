@@ -9,9 +9,8 @@ export const TEST_INSTANCE_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'pm-test-
 process.env.PRIVACY_INSTANCE_DIR = TEST_INSTANCE_DIR;
 process.env.PRIVACY_DB_PATH = path.join(TEST_INSTANCE_DIR, 'test.sqlite3');
 process.env.DISABLE_SCHEDULER = 'true';
-// Clear inherited reviewer env passcode by default unless a test explicitly tests REVIEWER_PASSCODE
-delete process.env.REVIEWER_PASSCODE;
-delete process.env.REVIEWER_BOOTSTRAP_TOKEN;
+// Never let a background photo re-verification (Python face engine) run during tests.
+process.env.DISABLE_PHOTO_REVERIFY = 'true';
 
 export function cleanupTestInstance(): void {
   fs.rmSync(TEST_INSTANCE_DIR, { recursive: true, force: true });
@@ -72,7 +71,11 @@ export async function startIsolatedServer(isProd = false): Promise<{
   close: () => Promise<void>;
 }> {
   const { createApp } = await import('../server/app.ts');
-  const app = await createApp({ isProd, skipVite: true });
+  const app = await createApp({
+    isProd,
+    skipVite: true,
+    enrollmentInspector: async () => ({ status: 'accepted' as const }),
+  });
   const server = http.createServer(app);
   await new Promise<void>((resolve) => {
     server.listen(0, '127.0.0.1', () => resolve());
@@ -98,14 +101,12 @@ export async function apiFetch(
     method?: string;
     body?: unknown;
     token?: string;
-    reviewerToken?: string;
     headers?: Record<string, string>;
   } = {}
 ) {
   const headers: Record<string, string> = { ...(opts.headers || {}) };
   if (opts.body !== undefined) headers['Content-Type'] = 'application/json';
   if (opts.token) headers.Authorization = `Bearer ${opts.token}`;
-  if (opts.reviewerToken) headers['X-Reviewer-Token'] = opts.reviewerToken;
 
   const res = await fetch(`${baseUrl}${pathname}`, {
     method: opts.method || 'GET',
@@ -118,4 +119,14 @@ export async function apiFetch(
     ? await res.json()
     : Buffer.from(await res.arrayBuffer());
   return { status: res.status, headers: res.headers, data };
+}
+
+// Stand-in for a successful automatic liveness + SFace verification, which needs the
+// Python face engine and a real camera sequence. Marks the account biometric_verified.
+export async function markBiometricVerified(email: string): Promise<void> {
+  const { db } = await import('../server/db.ts');
+  db.prepare(
+    `UPDATE identity_enrollments SET status = 'biometric_verified'
+     WHERE user_id = (SELECT id FROM users WHERE email = ?)`
+  ).run(email);
 }

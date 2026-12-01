@@ -131,6 +131,24 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
 
   return (
     <div className="space-y-8">
+
+      {data.user.selfieStatus === 'biometric_verified' && (
+        <section className="rounded-xl border border-emerald-200 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-950/30 px-5 py-4">
+          <div className="flex items-center gap-3">
+            <ShieldCheck className="h-5 w-5 text-emerald-600" />
+            <div>
+              <h2 className="text-sm font-semibold">
+                Biometric Verification Complete
+              </h2>
+              <p className="text-sm text-slate-600 dark:text-slate-300">
+                Your account has a recorded biometric verification.
+                Photo comparisons use local SFace processing when configured.
+              </p>
+            </div>
+          </div>
+        </section>
+      )}
+
       {!data.user.liveScanReady && (
         <div className="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-amber-300 dark:border-amber-800 bg-amber-50/70 dark:bg-amber-950/30 px-5 py-4">
           <div className="flex items-start gap-3">
@@ -140,8 +158,13 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                 Identity verification required before searching personal identifiers
               </h2>
               <p className="text-sm text-slate-600 dark:text-slate-300 mt-0.5">
-                Email: {data.user.emailVerified ? 'Verified' : 'Unverified'} · Selfie Review:{' '}
-                {data.user.selfieStatus.replace('_', ' ')}. Complete ownership verification to unlock external OSINT scans.
+                Email: {data.user.emailVerified ? 'Verified' : 'Unverified'} · Biometric status:{' '}
+                {data.user.selfieStatus === 'biometric_verified'
+                  ? 'Verified automatically'
+                  : data.user.selfieStatus === 'pending_biometric'
+                  ? 'Awaiting live biometric verification'
+                  : data.user.selfieStatus.replaceAll('_', ' ')}.
+                Complete the required identity checks to unlock external OSINT scans.
               </p>
             </div>
           </div>
@@ -234,32 +257,16 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
           <div className="mt-2 font-mono text-3xl font-semibold tabular-nums text-slate-900 dark:text-white">
             {data.totalFindings}
           </div>
-          <div className="mt-2 flex flex-wrap items-center gap-2 text-xs tabular-nums">
-            <span className="text-red-600 dark:text-red-400 font-medium">
-              {data.riskCounts.High} High
-            </span>
-            <span aria-hidden="true" className="text-slate-300">
-              ·
-            </span>
-            <span className="text-amber-600 dark:text-amber-400 font-medium">
-              {data.riskCounts.Medium} Medium
-            </span>
-            <span aria-hidden="true" className="text-slate-300">
-              ·
-            </span>
-            <span className="text-slate-600 dark:text-slate-400">
-              {data.riskCounts.Low} Low
-            </span>
-          </div>
-          {data.reviewCounts && (
-            <div className="mt-1.5 flex flex-wrap items-center gap-1.5 text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
-              <span>{data.reviewCounts.unverified} queued</span>
-              <span aria-hidden="true">·</span>
+          {data.reviewCounts ? (
+            <div className="mt-2 flex flex-wrap items-center gap-2 text-xs text-slate-600 dark:text-slate-400 tabular-nums">
+              <span>{data.reviewCounts.unverified} potential</span>
               <span>{data.reviewCounts.verifiedMatch} verified</span>
-              <span aria-hidden="true">·</span>
-              <span>{data.reviewCounts.safeLibrary} safe</span>
+              <span>{data.reviewCounts.safeLibrary} false positives</span>
             </div>
+          ) : (
+            <p className="mt-2 text-xs text-slate-500">Review counts unavailable.</p>
           )}
+          <p className="mt-1 text-xs text-slate-500">A match does not establish privacy harm.</p>
         </div>
 
         <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5">
@@ -373,13 +380,13 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
               Rule-Based Priority Weights
             </h2>
             <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-              Adjust how match confidence, site severity, and recency rank findings (sum must equal 1.00).
+              Adjust heuristic ranking weights for verified matches (sum must equal 1.00). These are not calibrated probabilities of harm.
             </p>
 
             <div className="mt-5 space-y-4">
               <div>
                 <div className="flex justify-between text-xs font-medium mb-1">
-                  <span>Identity Match Confidence</span>
+                  <span>Provider Evidence Weight</span>
                   <span className="font-mono tabular-nums">
                     {weights.confidence_weight.toFixed(2)}
                   </span>
@@ -399,7 +406,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
 
               <div>
                 <div className="flex justify-between text-xs font-medium mb-1">
-                  <span>Platform / Risk Severity</span>
+                  <span>Exposure Severity Weight</span>
                   <span className="font-mono tabular-nums">
                     {weights.severity_weight.toFixed(2)}
                   </span>
@@ -419,7 +426,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
 
               <div>
                 <div className="flex justify-between text-xs font-medium mb-1">
-                  <span>Recency</span>
+                  <span>Recency Weight</span>
                   <span className="font-mono tabular-nums">
                     {weights.recency_weight.toFixed(2)}
                   </span>

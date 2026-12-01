@@ -9,12 +9,17 @@ const FORBIDDEN_PATTERNS = [
   /\.(wal|shm|key|secret|pmbackup)$/i,
   /(^|\/)\.env($|\.(?!example))/i,
   /(^|\/)public\/assets(\/|$)/i,
-  /\.py$/i,
+  /(^|\/)__pycache__(\/|$)/i,
   /test_candidate/i,
   /test_reference/i,
 ];
 
 const EXCLUDE_DIRS = new Set([
+  '.pytest_cache',
+  '__pycache__',
+  'venv',
+  '.venv-face',
+  '.venv',
   '.git',
   'node_modules',
   'instance',
@@ -32,10 +37,17 @@ const INCLUDE_TOP_LEVEL = [
   'vite.config.ts',
   'index.html',
   'metadata.json',
+  'capacitor.config.ts',
+  'desktop',
+  'mobile',
+  'APP_DISTRIBUTION_ROADMAP.md',
   'DEPLOYMENT.md',
   '.env.example',
   '.gitignore',
   'server.ts',
+  'Dockerfile',
+  'package-lock.json',
+  'python-ai',
   'server',
   'src',
   'public',
@@ -62,7 +74,11 @@ export function isForbiddenArchivePath(relPath: string): boolean {
 function collectFiles(rootDir: string, relBase: string, out: string[]): void {
   const abs = path.join(rootDir, relBase);
   if (!fs.existsSync(abs)) return;
-  const stat = fs.statSync(abs);
+  // Never follow symbolic links into files outside the project.
+  // This also prevents linked secrets from entering release archives.
+  const stat = fs.lstatSync(abs);
+  if (stat.isSymbolicLink()) return;
+
   if (stat.isDirectory()) {
     const dirName = path.basename(abs);
     if (EXCLUDE_DIRS.has(dirName)) return;
@@ -71,6 +87,12 @@ function collectFiles(rootDir: string, relBase: string, out: string[]): void {
     }
   } else if (stat.isFile()) {
     const cleanRel = relBase.replace(/\\/g, '/');
+    if (/\.py$/i.test(cleanRel)) {
+      if (!cleanRel.startsWith('python-ai/')) return;
+      if (/(^|\/)test_[^/]*\.py$/i.test(cleanRel)) return;
+    }
+    if (/\.pyc$/i.test(cleanRel)) return;
+    if (/(^|\/)__pycache__(\/|$)/i.test(cleanRel)) return;
     if (isForbiddenArchivePath(cleanRel)) {
       throw new Error(`Refusing to package sensitive/excluded file: ${cleanRel}`);
     }

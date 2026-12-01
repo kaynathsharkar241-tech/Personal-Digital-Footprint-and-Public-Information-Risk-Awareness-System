@@ -1,3 +1,4 @@
+import { evaluateRelevance } from './relevance.ts';
 import { utcNow } from '../db.ts';
 import {
   ProviderRateLimitError,
@@ -32,7 +33,7 @@ function buildQueries(ctx: ScanContext): string[] {
     const clean = domain.trim().replace(/^https?:\/\//, '').replace(/\/$/, '');
     if (clean.length >= 4) identifiers.add(`"${clean}"`);
   }
-  return Array.from(identifiers).slice(0, 3).map((term) => `${term} public profile OR contact OR mention`);
+  return Array.from(identifiers).slice(0, 5);
 }
 
 function categoryForUrl(url: string): NormalizedFinding['category'] {
@@ -78,6 +79,7 @@ export const tavilySearchProvider: OsintProvider = {
     }
 
     const findings: NormalizedFinding[] = [];
+    const seenUrls = new Set<string>();
     let usedCache = false;
     try {
       for (const query of queries) {
@@ -100,7 +102,7 @@ export const tavilySearchProvider: OsintProvider = {
               query,
               topic: 'general',
               search_depth: 'basic',
-              max_results: 5,
+              max_results: 10,
               include_answer: false,
               include_raw_content: false,
             }),
@@ -126,9 +128,86 @@ export const tavilySearchProvider: OsintProvider = {
         for (const item of (payload.results ?? [])) {
           const url = String(item.url || '');
           if (!/^https?:\/\//i.test(url)) continue;
+          let normalizedUrl: URL;
+
+          try {
+            normalizedUrl = new URL(url);
+          } catch {
+            continue;
+          }
+
+          normalizedUrl.hash = '';
+
+          const canonicalUrl = normalizedUrl.toString();
+
+          if (seenUrls.has(canonicalUrl)) continue;
+
+
           const title = String(item.title || url).slice(0, 240);
           const content = String(item.content || '').slice(0, 700);
-          const score = Number.isFinite(Number(item.score)) ? Math.max(0, Math.min(1, Number(item.score))) : 0.45;
+
+          const match = evaluateRelevance(
+            title,
+            content,
+            url,
+            {
+              fullName: ctx.fullName,
+              username: ctx.username.replace(/^@/, '')
+            }
+          );
+
+          const matchedTypes = new Set(
+            match.matchedIdentifiers
+          );
+
+          for (const term of ctx.terms) {
+            const clean = term.trim();
+
+            const result = evaluateRelevance(
+              title, content, url,
+              clean.includes('@')
+                ? { email: clean }
+                : { fullName: clean }
+            );
+
+            if (result.relevance !== 'none') {
+              matchedTypes.add('additional monitored term');
+            }
+          }
+
+          for (const domain of ctx.domains) {
+            const clean = domain.trim()
+              .replace(/^https?:\/\//i, '')
+              .replace(/\/$/, '');
+
+            const result = evaluateRelevance(
+              title, content, url,
+              { domain: clean }
+            );
+
+            if (result.relevance !== 'none') {
+              matchedTypes.add('domain');
+            }
+          }
+
+          if (matchedTypes.size === 0) continue;
+
+          seenUrls.add(canonicalUrl);
+
+          const score =
+            typeof item.score === 'number' &&
+            Number.isFinite(item.score) &&
+            item.score >= 0 &&
+            item.score <= 1
+              ? item.score
+              : 0;
+
+          const evidenceLabels = [...matchedTypes]
+            .map(type => type === 'fullName'
+              ? 'full name'
+              : type)
+            .join(', ');
+
           findings.push({
             title: `Public web result: ${title}`,
             category: categoryForUrl(url),
@@ -136,11 +215,25 @@ export const tavilySearchProvider: OsintProvider = {
             sourceUrl: url,
             foundAt: retrievedAt,
             evidence: content || `Tavily returned this public URL for query: ${query}`,
-            explanation: 'This is a potential public-web match returned by Tavily, not proof that the page refers to the account owner. Open the source and verify it manually.',
+            explanation: `Detected identifiers: ${evidenceLabels}. Search relevance does not establish identity or harmful exposure. The provider score measures search relevance, not identity confidence. Review the original source before confirming this finding.`,
             confidence: score,
-            severity: 0.4,
-            recencyScore: item.published_date ? 0.75 : 0.5,
-            risk: score >= 0.8 ? 'Medium' : 'Low',
+            severity: 0,
+            recencyScore: (() => {
+            if (!item.published_date) return 0;
+
+            const published = Date.parse(item.published_date);
+
+            if (!Number.isFinite(published)) return 0;
+            if (published > Date.now()) return 0;
+
+            const ageDays =
+              (Date.now() - published) / 86400000;
+
+            return Math.round(
+              Math.max(0, 1 - ageDays / 365) * 1000
+            ) / 1000;
+          })(),
+            risk: 'Low',
             verificationStatus: 'Unverified',
           });
         }
@@ -153,7 +246,7 @@ export const tavilySearchProvider: OsintProvider = {
       const status = error instanceof ProviderRateLimitError ? 'rate_limited' : 'error';
       const message = error instanceof Error ? error.message : 'Unknown Tavily provider error.';
       recordProviderTelemetry({ providerId: this.id, providerName: this.name, status, error: message });
-      return { ...base, status, findings: [], message, cached: usedCache, latencyMs: Date.now() - started };
+      return { ...base, status, findings, message, cached: usedCache, latencyMs: Date.now() - started };
     }
   },
 };

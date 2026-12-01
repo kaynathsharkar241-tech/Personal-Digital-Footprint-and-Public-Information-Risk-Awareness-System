@@ -105,9 +105,9 @@ export function generateToken(byteLength = 32): { raw: string; hash: string } {
 export function generateRecoveryCodes(count = 8): Array<{ plain: string; hash: string }> {
   const codes: Array<{ plain: string; hash: string }> = [];
   for (let i = 0; i < count; i++) {
-    const partA = crypto.randomBytes(2).toString('hex').toUpperCase();
-    const partB = crypto.randomBytes(2).toString('hex').toUpperCase();
-    const plain = `PM-${partA}-${partB}`;
+    // 10 random bytes (80 bits) so a leaked hash cannot be brute-forced offline.
+    const groups = crypto.randomBytes(10).toString('hex').toUpperCase().match(/.{4}/g) as string[];
+    const plain = `PM-${groups.join('-')}`;
     codes.push({ plain, hash: sha256Hex(plain) });
   }
   return codes;

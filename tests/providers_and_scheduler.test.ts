@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict';
+import { installEmailMock, getDeliveredOTP } from './emailMock.ts';
 import { after, before, describe, it } from 'node:test';
 import {
   apiFetch,
   cleanupTestInstance,
   makeValidPngDataUrl,
+  markBiometricVerified,
   startIsolatedServer,
 } from './helpers.ts';
 
@@ -11,15 +13,16 @@ let baseUrl = '';
 let closeServer: (() => Promise<void>) | null = null;
 let userToken = '';
 let userId = 0;
+let restoreEmailMock: (() => void) | null = null;
 
 describe('OSINT Provider Coverage, Scheduled Worker & Live Free API Tests', () => {
   before(async () => {
-    process.env.REVIEWER_PASSCODE = 'SchedulerReviewer#2026';
+    restoreEmailMock = installEmailMock();
     const srv = await startIsolatedServer(false);
     baseUrl = srv.baseUrl;
     closeServer = srv.close;
 
-    // Register user + verify email + approve selfie via reviewer
+    // Register user + verify email + mark biometric verification as passed
     const reg = await apiFetch(baseUrl, '/api/auth/register', {
       method: 'POST',
       body: {
@@ -37,31 +40,16 @@ describe('OSINT Provider Coverage, Scheduled Worker & Live Free API Tests', () =
     const verify = await apiFetch(baseUrl, '/api/auth/verify-email/confirm', {
       method: 'POST',
       token: userToken,
-      body: { token: reg.data.previewVerificationToken },
+      body: { token: getDeliveredOTP('security-test@gmail.com') },
     });
     assert.equal(verify.status, 200);
 
-    const revUnlock = await apiFetch(baseUrl, '/api/reviewer/unlock', {
-      method: 'POST',
-      body: { passcode: 'SchedulerReviewer#2026' },
-    });
-    assert.equal(revUnlock.status, 200);
-
-    const approve = await apiFetch(baseUrl, '/api/reviewer/decide', {
-      method: 'POST',
-      reviewerToken: revUnlock.data.reviewerToken,
-      body: {
-        targetType: 'identity',
-        targetId: userId,
-        decision: 'approved',
-        reason: 'Automated test approval',
-      },
-    });
-    assert.equal(approve.status, 200);
+    await markBiometricVerified('security-test@gmail.com');
   });
 
   after(async () => {
     if (closeServer) await closeServer();
+    restoreEmailMock?.();
     cleanupTestInstance();
   });
 
@@ -77,7 +65,7 @@ describe('OSINT Provider Coverage, Scheduled Worker & Live Free API Tests', () =
           frequency: 'daily',
           last_scheduled_scan_at: null,
           email_verified_at: '2026-11-20T00:00:00Z',
-          selfie_status: 'approved',
+          selfie_status: 'biometric_verified',
           full_name: 'Alice',
         },
         now
@@ -93,7 +81,7 @@ describe('OSINT Provider Coverage, Scheduled Worker & Live Free API Tests', () =
           frequency: 'daily',
           last_scheduled_scan_at: '2026-11-24T06:00:00Z', // 6h ago < 24h
           email_verified_at: '2026-11-20T00:00:00Z',
-          selfie_status: 'approved',
+          selfie_status: 'biometric_verified',
           full_name: 'Alice',
         },
         now
@@ -109,7 +97,7 @@ describe('OSINT Provider Coverage, Scheduled Worker & Live Free API Tests', () =
           frequency: 'daily',
           last_scheduled_scan_at: null,
           email_verified_at: '2026-11-20T00:00:00Z',
-          selfie_status: 'approved',
+          selfie_status: 'biometric_verified',
           full_name: 'Alice',
         },
         now

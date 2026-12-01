@@ -1,12 +1,12 @@
 # Privacy Monitor — Deployment, Security & Backup Recovery Guide
 
-Privacy Monitor is a self-service progressive web application (React + Vite + TypeScript + Express + Node `node:sqlite`) designed to run in **zero-additional-cost mode** without mandatory paid APIs, SMTP servers, or external billing accounts.
+Privacy Monitor is a self-service progressive web application (React + Vite + TypeScript + Express + Node `node:sqlite`) designed to run in **zero-additional-cost mode** without mandatory paid APIs or external billing accounts (email verification uses Resend, which has a free tier).
 
 ---
 
 ## 1. Runtime Prerequisites
 
-- **Node.js 22.12+** (built-in `node:sqlite` and native Web Crypto / `crypto` support; tested on Node 22).
+- **Node.js 22.18+** (built-in `node:sqlite`, native Web Crypto, and unflagged TypeScript type stripping, which `npm start` relies on; tested on Node 22).
 - **npm** (or Bun lockfile compatible dependencies).
 - Persistent writable storage directory for runtime state (`instance/` by default, or `PRIVACY_INSTANCE_DIR`).
 - **HTTPS termination** in production (via reverse proxy such as Cloud Run, Nginx, Caddy, or Cloudflare) so WebAuthn Passkeys, Service Workers (PWA), and `navigator.mediaDevices.getUserMedia` camera access operate in a secure context.
@@ -30,7 +30,13 @@ npm run build
 NODE_ENV=production npm start
 ```
 
-For clean production distribution (excludes databases, keys, secrets, Python artifacts, and test fixtures):
+### Lockfile and Docker build prerequisites
+
+When dependencies change, run `npm install` with access to the npm registry and commit both `package.json` and the generated `package-lock.json`. Then run `npm run lockfile:check`, `npm ci`, `npm run lint`, `npm test`, and `npm run build`. Do not hand-edit transitive lockfile entries. Docker intentionally uses `npm ci` for reproducible builds and copies `mobile/native-biometric/` before installing because it is a local `file:` dependency.
+
+The Docker image uses the exact official `node:26.13.1-bookworm-slim` image for the Node runtime and runs the application as UID/GID `10001` (`app`), not root. `/app/instance` is a Docker volume for persistent database and secret storage. If you bind-mount a host directory there, make it writable by UID `10001`.
+
+For production distribution (the packaging configuration is intended to include the Python biometric engine and required ONNX models, while excluding databases, keys, secrets, virtual environments, caches, and test fixtures):
 
 ```bash
 npm run package:prod
@@ -46,12 +52,10 @@ npm run package:prod
 | Variable | Required? | Purpose | Zero-Cost Default |
 | --- | --- | --- | --- |
 | `PORT` | Optional | Listening port | `3000` |
-| `NODE_ENV` | Recommended (`production`) | Enables HSTS, strict production guards, static `dist/` serving | `development` |
+| `NODE_ENV` | Recommended (`production`) | Enables HSTS, strict production guards, static `dist/` serving | Unset in local development; set to `production` on a direct production deployment |
 | `APP_URL` / `PUBLIC_BASE_URL` | Required in prod for WebAuthn / OAuth | Canonical HTTPS origin (e.g. `https://privacy.example.com`) | Auto-detected from request host locally |
-| `SESSION_SECRET` | Recommended in prod | HMAC signing key for sessions & reviewer tokens | Securely auto-generated to `instance/session.secret` |
+| `SESSION_SECRET` | Recommended in prod | HMAC signing key for sessions | Securely auto-generated to `instance/session.secret` |
 | `EVIDENCE_KEY` | Recommended for portable vaults | 32-byte encryption key (`hex`, `base64`, or passphrase) for AES-256-GCM blobs | Auto-generated to `instance/encryption.key` |
-| `REVIEWER_PASSCODE` | Recommended in prod | Initial / environment-locked Trusted Reviewer Console passcode | Claimable once via UI if unset |
-| `REVIEWER_BOOTSTRAP_TOKEN` | Recommended in prod if claiming via UI | Server token guarding first-run reviewer passcode claim | Not required unless set |
 
 ### Free OSINT & AI Enhancers (Zero Paid Subscriptions)
 
@@ -75,10 +79,38 @@ The following free OSINT providers require **no API key**:
 | --- | --- | --- |
 | `BRAVE_API_KEY` | Paid-tier Web Search | Provider explicitly reported as unavailable/skipped — never treated as clean. |
 | `HIBP_API_KEY` | Paid HIBP v3 Email API | Provider explicitly reported as unavailable/skipped — never treated as clean. |
-| `SMTP_HOST`, `SMTP_PORT`, `SMTP_USERNAME`, `SMTP_PASSWORD`, `MAIL_FROM` | Optional SMTP relay | Verification tokens are shown via the preview fallback UI for single-host / zero-cost operation. |
+| `GOOGLE_API_KEY` + `GOOGLE_CSE_ID` (or `TAVILY_API_KEY`) | Needed for social search | Powers the Facebook / Instagram / TikTok / LinkedIn search. It only finds publicly indexed pages (the app never logs in to or scrapes those sites). Create the Google Programmable Search Engine with **Search the entire web** on. Uses up to 8 queries per scan. |
+| `RESEND_API_KEY`, `MAIL_FROM` | Resend email delivery | **Needed for email verification.** If unset, `/api/auth/verify-email/resend` returns 503 and live scans stay blocked until the email is verified (a verified Google sign-in also satisfies this). |
+| `AUTO_AI_ASSESS` | Optional; disabled by default | Automatic assessment is enabled only when this is explicitly `true` AND `GEMINI_API_KEY` is a non-empty, non-placeholder key. At most 5 new findings per scan are assessed. |
+| `DISABLE_SCHEDULER`, `PRIVACY_DB_PATH`, `PRIVACY_INSTANCE_DIR` | Optional | Disable background scans / relocate the database and instance folder. |
+| `DISABLE_HMR` | Optional; development only | Set `true` to disable Vite HMR and file watching in the development server. |
+| `DISABLE_PHOTO_REVERIFY` | Optional | Set `true` to disable startup background re-verification of inconclusive monitoring photos. Default is enabled. |
+| `PRIVACY_MONITOR_URL` | Desktop wrapper only | Optional URL opened by the desktop shell. Defaults to `http://127.0.0.1:3000`; remote URLs must use HTTPS. |
 | `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET` | Optional Google OIDC | `/api/auth/google/status` reports `{ configured: false }`; password, PIN, recovery code, and WebAuthn passkeys remain fully functional. |
 
 ---
+
+### Local YuNet / SFace Configuration
+
+| Variable | Purpose |
+| --- | --- |
+| `SFACE_COSINE_THRESHOLD` | Cosine-similarity decision threshold for automatic biometric comparison |
+| `FACE_PYTHON_PATH` | Optional Python executable path for the local biometric engine |
+
+The provisional development threshold is `0.363`, based on OpenCV's
+published SFace LFW benchmark. This is **not** a threshold calibrated
+or validated on Privacy Monitor's deployment population.
+
+Official reference:
+https://docs.opencv.org/4.x/d0/dd4/tutorial_dnn_face.html
+
+The application must not treat missing, invalid, or inconclusive
+biometric comparisons as successful verification.
+
+Production deployment requires separate security, biometric,
+and end-to-end validation. A Docker image must also contain the
+Python runtime, required Python dependencies, YuNet model,
+and SFace model. Packaging source files alone is not sufficient.
 
 ## 4. Google OAuth Callback Setup (Optional)
 
@@ -97,20 +129,37 @@ Privacy Monitor encrypts all uploaded selfies, monitoring photos, Image Studio f
 **Critical Rule:** Encrypted database backups (`.pmbackup`) deliberately exclude host secrets and encryption keys (`encryption.key`, `session.secret`, `.env`) so compromised archives cannot decrypt stored blobs alone.
 
 ### Backup Procedure
+There is deliberately **no web endpoint** for backup or restore; these are operator commands run on the server.
 1. Preserve **`EVIDENCE_KEY`** (or back up `instance/encryption.key`) in a separate password manager or KMS secret store.
-2. Open **Reviewer Audit Console -> Encrypted Database Backup & Restore**.
-3. Enter a 12+ character passphrase and click **Export Backup**.
-   - Creates a `VACUUM INTO` atomic SQLite snapshot encrypted with **AES-256-GCM** + **scrypt** key derivation and verifies SQLite integrity.
+2. Run `BACKUP_PASSPHRASE='<12+ chars>' npm run backup -- export backups/privacy-monitor.pmbackup`.
+   - Creates a `VACUUM INTO` atomic SQLite snapshot encrypted with **AES-256-GCM** + **scrypt** key derivation and verifies SQLite integrity. The file is written with mode 0600 and an existing file is never overwritten.
 
 ### Verification & Restoration Procedure
 1. Restore `EVIDENCE_KEY` / `instance/encryption.key` on the target server first so stored encrypted photos and case evidence decrypt cleanly.
-2. Open **Reviewer Audit Console** on the target instance, select the `.pmbackup` archive, enter the backup passphrase, and click **Verify** (runs AEAD decryption + SHA-256 check + SQLite `PRAGMA integrity_check`).
-3. Click **Restore** to atomically replace the live SQLite database from the verified snapshot.
+2. Verify: `BACKUP_PASSPHRASE='…' npm run backup -- verify backups/privacy-monitor.pmbackup` (AEAD decryption + SHA-256 check + SQLite `PRAGMA integrity_check`).
+3. **Stop the server**, then restore: `BACKUP_PASSPHRASE='…' npm run backup -- restore backups/privacy-monitor.pmbackup`, and start the server again.
 
 ---
 
 ## 6. Known Operational & Architectural Boundaries
 
-- **Face Screening vs. Neural Biometrics:** Camera check captures a 3-frame local sequence + optional opt-in Gemini 1:1 visual comparison + mandatory human Trusted Reviewer sign-off. Dedicated DeepFace/ArcFace neural embeddings, certified biometric liveness, forensic deepfake detectors, and automatic open-web reverse-image uploads are not integrated in this build.
+- **Automatic Biometric Verification:** Registration uses local YuNet face detection and image-quality screening. Following the existing three-frame camera/liveness workflow, OpenCV SFace compares the enrolled reference with captured frames. The automatic decision requires successful liveness processing and three valid comparisons meeting the configured similarity threshold. Successful decisions record `biometric_verified`. There is no manual reviewer: identity and every monitoring photo are verified automatically. Once an account is `biometric_verified`, each uploaded photo is compared locally (YuNet quality check plus SFace) with the enrolled selfie and marked `verified` (match), `rejected` (no match) or `inconclusive` (no usable face, or comparison unavailable). Photos uploaded earlier, or left inconclusive, are re-verified automatically after the account passes biometric verification and on server start. Opt-in Gemini screening is advisory only and never verifies a photo.
+- **Biometric Limitations:** The current liveness implementation is not certified anti-spoofing. SFace scores are not probabilities of identity. A face match does not establish legal identity, photograph ownership, or misuse. Webcam-based validation and deployment-specific threshold evaluation remain outstanding.
 - **Passkeys (WebAuthn):** Bound to the Relying Party ID (`RP ID`) matching the active hostname (`localhost` or your deployed domain). Moving domains requires registering a new passkey for the new hostname.
 - **SQLite Concurrency:** Uses WAL mode and single-process Node `node:sqlite`. Designed for single-node deployments rather than multi-container horizontal replicas sharing one disk file.
+
+
+### Reverse Proxy Security
+
+Set `TRUST_PROXY_HOPS=0` for direct or local connections.
+
+For deployment behind exactly one trusted reverse proxy,
+set `TRUST_PROXY_HOPS=1`, provided the application cannot
+be accessed directly and the proxy correctly manages
+forwarded headers.
+
+Set `PUBLIC_BASE_URL` to the application's canonical HTTPS
+URL for OAuth and WebAuthn integrations.
+
+Do not expose the application's internal HTTP port directly
+when relying on trusted proxy headers.

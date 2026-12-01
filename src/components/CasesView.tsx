@@ -7,7 +7,7 @@ import {
   Lock,
   Sparkles,
 } from 'lucide-react';
-import { apiRequest, getSessionToken } from '../lib/api.ts';
+import { apiRequest } from '../lib/api.ts';
 import type { CaseEvent, CaseItem, EvidenceItem, ResponseGuide } from '../lib/types.ts';
 
 interface CasesViewProps {
@@ -49,6 +49,8 @@ export const CasesView: React.FC<CasesViewProps> = ({
   const [editResolutionSummary, setEditResolutionSummary] = useState('');
   const [draftLoading, setDraftLoading] = useState(false);
   const [uploadingEv, setUploadingEv] = useState(false);
+  const [downloadingPdf, setDownloadingPdf] = useState(false);
+  const [downloadingEvidenceId, setDownloadingEvidenceId] = useState<number | null>(null);
 
   const [msg, setMsg] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -146,18 +148,50 @@ export const CasesView: React.FC<CasesViewProps> = ({
     }
   };
 
+  // Download authenticated case files without exposing session tokens in URLs.
+  const saveDownload = (blob: Blob, filename: string) => {
+    const objectUrl = URL.createObjectURL(blob);
+    const anchor = document.createElement('a');
+
+    anchor.href = objectUrl;
+    anchor.download = filename;
+    anchor.style.display = 'none';
+
+    document.body.appendChild(anchor);
+    anchor.click();
+    anchor.remove();
+
+    // Give the browser time to begin the download before releasing the URL.
+    window.setTimeout(() => URL.revokeObjectURL(objectUrl), 60_000);
+  };
+
   const handleDownloadCasePdf = async () => {
-    if (!detail) return;
+    if (!detail || downloadingPdf) return;
+
+    setError(null);
+    setDownloadingPdf(true);
+
     try {
-      const blob = await apiRequest<Blob>(`/api/cases/${detail.caseItem.id}/report.pdf`);
-      const objUrl = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = objUrl;
-      a.download = `privacy_case_${detail.caseItem.id}_dossier.pdf`;
-      a.click();
-      URL.revokeObjectURL(objUrl);
+      const blob = await apiRequest<Blob>(
+        `/api/cases/${detail.caseItem.id}/report.pdf`
+      );
+
+      if (!blob.size) {
+        throw new Error('The generated case report is empty.');
+      }
+
+      saveDownload(
+        blob,
+        `privacy_case_${detail.caseItem.id}_dossier.pdf`
+      );
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Could not download case PDF dossier.');
+      setError(
+        err instanceof Error
+          ? err.message
+          : 'Could not download the case PDF.'
+      );
+    } finally {
+      setDownloadingPdf(false);
     }
   };
 
@@ -180,6 +214,35 @@ export const CasesView: React.FC<CasesViewProps> = ({
     if (!file || !detail) return;
     setError(null);
     setMsg(null);
+
+    // Match the server's evidence restrictions before reading the file.
+    const maxEvidenceBytes = 5 * 1024 * 1024;
+    const allowedEvidenceTypes = new Set([
+      'image/png',
+      'image/jpeg',
+      'application/pdf',
+      'text/plain',
+    ]);
+
+    // Some browsers report an empty MIME type for TXT files.
+    const evidenceMime =
+      file.type ||
+      (file.name.toLowerCase().endsWith('.txt')
+        ? 'text/plain'
+        : '');
+
+    if (!allowedEvidenceTypes.has(evidenceMime)) {
+      setError('Supported evidence formats: PNG, JPEG, PDF and TXT.');
+      e.target.value = '';
+      return;
+    }
+
+    if (file.size === 0 || file.size > maxEvidenceBytes) {
+      setError('Evidence file must be between 1 byte and 5 MB.');
+      e.target.value = '';
+      return;
+    }
+
     setUploadingEv(true);
     try {
       const base64 = await new Promise<string>((resolve, reject) => {
@@ -197,14 +260,14 @@ export const CasesView: React.FC<CasesViewProps> = ({
         method: 'POST',
         body: JSON.stringify({
           name: file.name,
-          mime: file.type || 'application/octet-stream',
+          mime: evidenceMime,
           dataBase64: base64,
         }),
       });
       setMsg(`Encrypted evidence "${file.name}" saved to vault.`);
       await loadDetail(detail.caseItem.id);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Evidence upload failed.');
+      setError(err instanceof Error ? err.message : 'Could not upload encrypted evidence.');
     } finally {
       setUploadingEv(false);
       e.target.value = '';
@@ -212,22 +275,34 @@ export const CasesView: React.FC<CasesViewProps> = ({
   };
 
   const handleDownloadEvidence = async (ev: EvidenceItem) => {
-    if (!detail) return;
+    if (!detail || downloadingEvidenceId !== null) return;
+
+    setError(null);
+    setDownloadingEvidenceId(ev.id);
+
     try {
-      const token = getSessionToken();
-      const res = await fetch(`/api/cases/${detail.caseItem.id}/evidence/${ev.id}`, {
-        headers: token ? { Authorization: `Bearer ${token}` } : {},
-      });
-      if (!res.ok) throw new Error('Download failed.');
-      const blob = await res.blob();
-      const objUrl = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = objUrl;
-      a.download = ev.name;
-      a.click();
-      URL.revokeObjectURL(objUrl);
+      const blob = await apiRequest<Blob>(
+        `/api/cases/${detail.caseItem.id}/evidence/${ev.id}`
+      );
+
+      if (!blob.size) {
+        throw new Error('The downloaded evidence file is empty.');
+      }
+
+      // Prevent path characters in stored filenames from reaching downloads.
+      const filename =
+        ev.name.replace(/[\\/\x00-\x1f\x7f]/g, '_') ||
+        `case_evidence_${ev.id}`;
+
+      saveDownload(blob, filename);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Could not download encrypted evidence.');
+      setError(
+        err instanceof Error
+          ? err.message
+          : 'Could not download case evidence.'
+      );
+    } finally {
+      setDownloadingEvidenceId(null);
     }
   };
 
@@ -463,10 +538,11 @@ export const CasesView: React.FC<CasesViewProps> = ({
                   <button
                     type="button"
                     onClick={handleDownloadCasePdf}
+                    disabled={downloadingPdf}
                     className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 px-3 py-2 text-xs font-medium whitespace-nowrap cursor-pointer"
                   >
                     <Download className="w-3.5 h-3.5" />
-                    Download Case PDF
+                    {downloadingPdf ? 'Preparing PDF...' : 'Download Case PDF'}
                   </button>
                   <button
                     type="button"
@@ -608,10 +684,13 @@ export const CasesView: React.FC<CasesViewProps> = ({
                         <button
                           type="button"
                           onClick={() => handleDownloadEvidence(ev)}
+                          disabled={downloadingEvidenceId !== null}
                           className="inline-flex items-center gap-1 rounded border border-slate-200 dark:border-slate-700 px-2.5 py-1 hover:bg-slate-50 dark:hover:bg-slate-800 shrink-0 cursor-pointer"
                         >
                           <Download className="w-3 h-3" />
-                          Decrypt &amp; Download
+                          {downloadingEvidenceId === ev.id
+                            ? 'Downloading...'
+                            : 'Decrypt & Download'}
                         </button>
                       </div>
                     ))}

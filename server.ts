@@ -8,6 +8,7 @@ import { validateRuntimeConfiguration } from './server/security.ts';
 dotenv.config();
 
 const PORT = Number(process.env.PORT || 3000);
+const HOST = process.env.HOST?.trim() || '0.0.0.0';
 
 async function startServer() {
   const isProd = process.env.NODE_ENV === 'production';
@@ -28,8 +29,9 @@ async function startServer() {
   const app = await createApp({ isProd, httpServer });
   httpServer.on('request', app);
 
-  httpServer.listen(PORT, '0.0.0.0', () => {
-    console.log(`Privacy Monitor running at http://0.0.0.0:${PORT}`);
+  httpServer.listen(PORT, HOST, () => {
+    const displayHost = HOST === '0.0.0.0' ? '0.0.0.0' : HOST;
+    console.log(`Privacy Monitor running at http://${displayHost}:${PORT}`);
     startScheduler();
   });
 

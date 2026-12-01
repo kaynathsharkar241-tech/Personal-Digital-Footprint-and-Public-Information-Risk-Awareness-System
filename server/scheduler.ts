@@ -2,6 +2,8 @@ import { sha256Hex } from './crypto.ts';
 import { db, utcNow } from './db.ts';
 import { getProviderCatalog, runOsintScan } from './providers/registry.ts';
 import { computePriority } from './scanner.ts';
+import { assessSingleFinding } from './gemini.ts';
+import { isAutomaticAssessmentEnabled } from './autoAssessmentPolicy.ts';
 
 const FREQUENCY_MS: Record<string, number> = {
   daily: 24 * 60 * 60 * 1000,
@@ -23,6 +25,32 @@ export interface DueMonitorRow {
   last_scheduled_scan_at: string | null;
   email_verified_at: string | null;
   selfie_status: string | null;
+}
+
+const AUTO_AI_MAX_PER_SCAN = 5;
+
+// Advisory AI assessment of newly recorded findings. Runs in the background,
+// only after explicit AUTO_AI_ASSESS=true opt-in AND a real Gemini key;
+// sends only the fields the model needs, and never blocks or fails a scan.
+async function autoAssessNewFindings(findingIds: number[]): Promise<void> {
+  if (!isAutomaticAssessmentEnabled(process.env)) return;
+  for (const id of findingIds.slice(0, AUTO_AI_MAX_PER_SCAN)) {
+    try {
+      const f = db
+        .prepare('SELECT id, title, category, source, risk, explanation FROM findings WHERE id = ?')
+        .get(id) as
+        | { id: number; title: string; category: string; source: string; risk: string; explanation: string }
+        | undefined;
+      if (!f) continue;
+      const assessment = await assessSingleFinding(f);
+      db.prepare("UPDATE findings SET ai_advice = ? WHERE id = ? AND ai_advice = ''").run(
+        JSON.stringify(assessment),
+        id
+      );
+    } catch {
+      // Advisory only: a failed or unavailable AI call must not affect scan results.
+    }
+  }
 }
 
 let schedulerTimer: ReturnType<typeof setInterval> | null = null;
@@ -77,8 +105,13 @@ export async function executeScanForUser(
     | undefined;
 
   if (!userRow) throw new Error('Account not found.');
-  if (!userRow.email_verified_at || userRow.selfie_status !== 'approved') {
-    throw new Error('Identity verification (verified email and approved selfie) is required before scanning.');
+  // Identity is verified automatically by liveness plus local SFace comparison.
+  const identityVerified = userRow.selfie_status === 'biometric_verified';
+
+  if (!userRow.email_verified_at || !identityVerified) {
+    throw new Error(
+      'Verified email and completed identity verification are required before scanning.'
+    );
   }
   if (!userRow.full_name?.trim()) {
     throw new Error('Save your monitoring profile before running a scan.');
@@ -101,14 +134,32 @@ export async function executeScanForUser(
     .map((s) => s.trim())
     .filter((s) => s.length >= 3);
 
+  // Merge additional identifiers explicitly authorized in the Identity Manager.
+  // The original monitoring-profile authorization gate above still applies.
+  const identityAssets = db.prepare(
+    `SELECT asset_type, value FROM identity_assets
+     WHERE user_id = ? AND authorized = 1 ORDER BY id ASC`
+  ).all(userId) as Array<{ asset_type: string; value: string }>;
+  for (const asset of identityAssets) {
+    const value = asset.value.trim();
+    if (!value) continue;
+    if (asset.asset_type === 'domain') {
+      domainsList.push(value);
+    } else if (asset.asset_type !== 'full_name' || value.toLowerCase() !== userRow.full_name.trim().toLowerCase()) {
+      termsList.push(value);
+    }
+  }
+  const uniqueTerms = Array.from(new Set(termsList)).slice(0, 30);
+  const uniqueDomains = Array.from(new Set(domainsList)).slice(0, 20);
+
   const now = utcNow();
   const scanOutcome = await runOsintScan({
     userId,
     email: userRow.email,
     fullName: userRow.full_name,
     username: userRow.username || '',
-    terms: termsList,
-    domains: domainsList,
+    terms: uniqueTerms,
+    domains: uniqueDomains,
     authorizedAt,
   });
 
@@ -149,6 +200,7 @@ export async function executeScanForUser(
 
   const weights = getPriorityWeightsForUser(userId);
   let inserted = 0;
+  const newFindingIds: number[] = [];
   const insertStmt = db.prepare(
     `INSERT OR IGNORE INTO findings
      (user_id, scan_id, signature, title, category, source_name, source, found_at, risk, evidence, explanation, confidence, severity, recency_score, priority, verification_status, user_verified)
@@ -157,7 +209,18 @@ export async function executeScanForUser(
 
   for (const f of scanOutcome.findings) {
     const sig = sha256Hex(`${f.sourceName}|${f.category}|${f.sourceUrl}|${f.title}`);
-    const priority = computePriority(f.confidence, f.severity, f.recencyScore, weights);
+    // Unverified matches must not be treated as
+    // confirmed personal privacy exposures.
+    const isVerified = f.verificationStatus === 'Verified Match';
+
+    const priority = isVerified
+      ? computePriority(
+          f.confidence,
+          f.severity,
+          f.recencyScore,
+          weights
+        )
+      : 0;
     const r = insertStmt.run(
       userId,
       scanId,
@@ -177,6 +240,7 @@ export async function executeScanForUser(
       f.verificationStatus
     );
     inserted += Number(r.changes);
+    if (Number(r.changes) > 0) newFindingIds.push(Number(r.lastInsertRowid));
   }
 
   db.prepare('UPDATE scans SET findings_count = ? WHERE id = ?').run(inserted, scanId);
@@ -185,12 +249,28 @@ export async function executeScanForUser(
     db.prepare('UPDATE monitors SET last_scheduled_scan_at = ? WHERE user_id = ?').run(now, userId);
   }
 
-  const label = mode === 'scheduled' ? 'Scheduled OSINT scan' : 'Real OSINT scan';
-  db.prepare('INSERT INTO notifications (user_id, body, created_at) VALUES (?, ?, ?)').run(
-    userId,
-    `${label} recorded ${inserted} new match(es) (${parts.join(', ')}).`,
-    now
-  );
+  // Report actual provider results without claiming unverified
+  // findings are confirmed privacy exposures.
+  const label = mode === 'scheduled'
+    ? 'Scheduled OSINT scan'
+    : 'Live OSINT scan';
+
+  const coverageNote = scanOutcome.incompleteCoverage
+    ? ' Provider coverage was incomplete.'
+    : scanOutcome.hasSkippedProviders
+    ? ' Some provider checks were skipped.'
+    : '';
+
+  const notificationBody =
+    `${label} completed: ${inserted} new potential finding(s) recorded. ` +
+    `${parts.join('; ')}.${coverageNote} ` +
+    'Review evidence before confirming an exposure.';
+
+  db.prepare(
+    'INSERT INTO notifications (user_id, body, created_at) VALUES (?, ?, ?)'
+  ).run(userId, notificationBody, now);
+
+  void autoAssessNewFindings(newFindingIds);
 
   return {
     ok: true,
@@ -223,7 +303,10 @@ export function isMonitorDue(
   nowMs = Date.now()
 ): boolean {
   if (!monitor.enabled || !monitor.authorization_confirmed) return false;
-  if (!monitor.email_verified_at || monitor.selfie_status !== 'approved') return false;
+  // Scheduled scans follow the same identity rule as live scans.
+  const identityVerified = monitor.selfie_status === 'biometric_verified';
+
+  if (!monitor.email_verified_at || !identityVerified) return false;
   if (!monitor.full_name?.trim()) return false;
 
   if (!monitor.last_scheduled_scan_at) return true;
