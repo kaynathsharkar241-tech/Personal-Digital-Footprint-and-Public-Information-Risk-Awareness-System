@@ -60,43 +60,6 @@ export interface FindingReviewEvent {
   reviewed_at: string;
 }
 
-export interface ProviderRunSummary {
-  providerId: string;
-  providerName: string;
-  categoryFocus: string;
-  status: 'ok' | 'unavailable' | 'rate_limited' | 'error' | 'skipped';
-  findingsCount: number;
-  cached: boolean;
-  latencyMs: number;
-  requiresKey: boolean;
-  keyEnvVar?: string;
-  message: string;
-}
-
-export interface ProviderCatalogItem {
-  id: string;
-  name: string;
-  categoryFocus: string;
-  description: string;
-  freeTierLimit: string;
-  requiresKey: boolean;
-  keyEnvVar?: string;
-  configured: boolean;
-  isPaidTier: boolean;
-  requestsToday: number;
-  cacheHits: number;
-  lastStatus: string;
-  lastError: string;
-  lastCheckedAt: string | null;
-  rateLimitRemaining: string;
-}
-
-export interface SkippedProviderInfo {
-  providerId: string;
-  providerName: string;
-  reason: string;
-}
-
 export interface ScanRecord {
   id: number;
   created_at: string;
@@ -104,13 +67,7 @@ export interface ScanRecord {
   status: string;
   findings_count: number;
   authorized_at?: string;
-  providerSummary?: ProviderRunSummary[];
-  incompleteCoverage?: boolean;
-  unavailableCount?: number;
-  skippedCount?: number;
-  hasSkippedProviders?: boolean;
-  skippedProviders?: SkippedProviderInfo[];
-  totalProviders?: number;
+  coverageStatus?: 'complete' | 'partial' | 'some_checks_skipped' | 'failed';
 }
 
 export interface SchedulerStatus {

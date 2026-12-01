@@ -1,8 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
-  Activity,
-  AlertTriangle,
-  CheckCircle2,
   Download,
   ExternalLink,
   FolderPlus,
@@ -18,7 +15,6 @@ import { apiRequest } from '../lib/api.ts';
 import type {
   Finding,
   FindingReviewEvent,
-  ProviderCatalogItem,
   ResponseGuide,
   ScanRecord,
   SchedulerStatus,
@@ -59,7 +55,6 @@ export const MonitoringScansView: React.FC<MonitoringScansViewProps> = ({
     authorization_confirmed: 0,
     authorization_at: null as string | null,
   });
-  const [providers, setProviders] = useState<ProviderCatalogItem[]>([]);
   const [scheduler, setScheduler] = useState<SchedulerStatus | null>(null);
   const [savingMonitor, setSavingMonitor] = useState(false);
 
@@ -111,7 +106,6 @@ export const MonitoringScansView: React.FC<MonitoringScansViewProps> = ({
       const [mRes, fRes] = await Promise.all([
         apiRequest<{
           monitor: typeof monitor;
-          providers: ProviderCatalogItem[];
           scheduler?: SchedulerStatus;
         }>('/api/monitoring'),
         apiRequest<{
@@ -125,7 +119,6 @@ export const MonitoringScansView: React.FC<MonitoringScansViewProps> = ({
       ]);
       setMonitor(mRes.monitor);
       setScanAuthorized(Boolean(mRes.monitor.authorization_confirmed));
-      setProviders(mRes.providers ?? []);
       setScheduler(mRes.scheduler ?? null);
       setFindings(fRes.findings);
       setReviewHistory(fRes.reviewHistory ?? []);
@@ -170,28 +163,21 @@ export const MonitoringScansView: React.FC<MonitoringScansViewProps> = ({
     setScanning(true);
     try {
       const res = await apiRequest<{
-        ok: boolean;
         newFindings: number;
-        totalReturned: number;
-        okProviders: number;
-        skippedCount: number;
-        incompleteCoverage: boolean;
-        failedOrUnavailableProviders: string[];
-        providers: ProviderCatalogItem[];
+        coverageStatus: 'complete' | 'partial' | 'some_checks_skipped' | 'failed';
       }>('/api/scan', {
         method: 'POST',
         body: JSON.stringify({ authorized: scanAuthorized }),
       });
-      setProviders(res.providers ?? []);
-      if (res.incompleteCoverage) {
+      if (res.coverageStatus === 'partial' || res.coverageStatus === 'some_checks_skipped') {
         setStatusMsg(
-          `Real OSINT scan completed across ${res.okProviders} active provider(s) (${res.skippedCount} skipped): ${res.newFindings} new unique match(es) stored (${res.totalReturned} inspected). Coverage incomplete — unavailable/failed: ${res.failedOrUnavailableProviders.join(', ')}.`
+          `Monitoring scan completed. ${res.newFindings} new potential finding(s) recorded. Some checks could not be completed, so results may be incomplete.`
         );
+      } else if (res.coverageStatus === 'failed') {
+        setStatusMsg('Monitoring scan could not be completed. Please try again later.');
       } else {
         setStatusMsg(
-          `Real OSINT scan finished across ${res.okProviders} active provider(s)${
-            res.skippedCount > 0 ? ` (${res.skippedCount} skipped for missing identifiers)` : ''
-          }: ${res.newFindings} new match(es) stored (${res.totalReturned} inspected).`
+          `Monitoring scan completed. ${res.newFindings} new potential finding(s) recorded.`
         );
       }
       await loadAll();
@@ -223,9 +209,6 @@ export const MonitoringScansView: React.FC<MonitoringScansViewProps> = ({
       if (res.recordedFindingId) {
         await loadAll();
         onRefreshDashboard();
-      } else {
-        const statusRes = await apiRequest<{ providers: ProviderCatalogItem[] }>('/api/providers/status');
-        setProviders(statusRes.providers);
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Password breach check failed.');
@@ -350,33 +333,10 @@ export const MonitoringScansView: React.FC<MonitoringScansViewProps> = ({
   };
 
   const latestScan = scans[0];
-  const latestUnavailable =
-    latestScan?.providerSummary?.filter(
-      (p) => p.status === 'unavailable' || p.status === 'error' || p.status === 'rate_limited'
-    ) ?? [];
-  const latestSkipped =
-    latestScan?.providerSummary?.filter((p) => p.status === 'skipped') ?? [];
+  const latestCoverageIncomplete =
+    latestScan?.coverageStatus === 'partial' ||
+    latestScan?.coverageStatus === 'some_checks_skipped';
 
-  // Report actual provider coverage without generating findings.
-  const coverageSummary = latestScan?.providerSummary
-    ? {
-        total: latestScan.providerSummary.length,
-        successful: latestScan.providerSummary.filter(
-          (provider) => provider.status === 'ok'
-        ).length,
-        skipped: latestScan.providerSummary.filter(
-          (provider) => provider.status === 'skipped'
-        ).length,
-        unavailable: latestScan.providerSummary.filter(
-          (provider) =>
-            provider.status === 'unavailable' ||
-            provider.status === 'error' ||
-            provider.status === 'rate_limited'
-        ).length,
-      }
-    : null;
-
-  const freeActiveCount = providers.filter((p) => !p.isPaidTier && p.configured).length;
 
   return (
     <div className="space-y-6">
@@ -394,93 +354,13 @@ export const MonitoringScansView: React.FC<MonitoringScansViewProps> = ({
         </div>
       )}
 
-      {(latestUnavailable.length > 0 || latestSkipped.length > 0) && (
+      {latestCoverageIncomplete && (
         <div
           role="status"
-          className="rounded-xl border border-amber-300 dark:border-amber-800 bg-amber-50/70 dark:bg-amber-950/30 px-5 py-4 text-xs text-amber-900 dark:text-amber-200 space-y-2"
+          className="rounded-lg border border-amber-200 dark:border-amber-900/60 bg-amber-50 dark:bg-amber-950/30 px-4 py-3 text-sm text-amber-800 dark:text-amber-200"
         >
-          <div className="flex items-center gap-2 font-semibold text-sm">
-            <AlertTriangle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0" />
-            <span>
-              {latestUnavailable.length > 0
-                ? 'Incomplete Scan Coverage Warning'
-                : `${latestSkipped.length} Provider Check(s) Skipped on Latest Scan`}
-            </span>
-          </div>
-          {latestUnavailable.length > 0 && (
-            <div className="space-y-1">
-              <p>
-                Unavailable or errored providers are never reported as clean matches:
-              </p>
-              <ul className="list-disc pl-5 space-y-0.5 font-mono">
-                {latestUnavailable.map((p) => (
-                  <li key={p.providerId}>
-                    {p.providerName} [{p.status}]: {p.message}
-                  </li>
-                ))}
-              </ul>
-            </div>
-          )}
-          {latestSkipped.length > 0 && (
-            <div className="space-y-1">
-              <p>
-                Skipped providers (add a handle, domain, or stack keyword above to include them):
-              </p>
-              <ul className="list-disc pl-5 space-y-0.5 font-mono">
-                {latestSkipped.map((p) => (
-                  <li key={p.providerId}>
-                    {p.providerName} [skipped]: {p.message}
-                  </li>
-                ))}
-              </ul>
-            </div>
-          )}
+          Some monitoring checks could not be completed. Results may not cover every relevant public source.
         </div>
-      )}
-
-      {coverageSummary && (
-        <section
-          aria-label="Latest OSINT scan coverage"
-          className="rounded-xl border border-slate-200 dark:border-slate-800 p-5 space-y-3"
-        >
-          <h2 className="font-semibold text-sm">
-            Latest OSINT Scan Coverage
-          </h2>
-
-          <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-sm">
-            <div>
-              <p className="text-slate-500">Providers checked</p>
-              <p className="text-xl font-semibold">
-                {coverageSummary.total}
-              </p>
-            </div>
-            <div>
-              <p className="text-slate-500">Successful</p>
-              <p className="text-xl font-semibold">
-                {coverageSummary.successful}
-              </p>
-            </div>
-            <div>
-              <p className="text-slate-500">Skipped</p>
-              <p className="text-xl font-semibold">
-                {coverageSummary.skipped}
-              </p>
-            </div>
-            <div>
-              <p className="text-slate-500">Unavailable / failed</p>
-              <p className="text-xl font-semibold">
-                {coverageSummary.unavailable}
-              </p>
-            </div>
-          </div>
-
-          <p className="text-xs text-slate-500 dark:text-slate-400">
-            {coverageSummary.unavailable > 0 ||
-            coverageSummary.skipped > 0
-              ? 'Coverage is incomplete. Missing results must not be interpreted as evidence that an exposure does not exist.'
-              : 'All participating providers reported successful execution. Results reflect only their available sources and query coverage.'}
-          </p>
-        </section>
       )}
 
       {/* Monitoring Profile Configuration + Real OSINT Launcher */}
@@ -533,7 +413,7 @@ export const MonitoringScansView: React.FC<MonitoringScansViewProps> = ({
               </div>
               <div>
                 <label className="block text-xs font-medium mb-1">
-                  Stack / Additional Keywords (for NVD CVE, CISA KEV, GitHub repos)
+                  Stack / Additional Keywords
                 </label>
                 <input
                   type="text"
@@ -586,7 +466,7 @@ export const MonitoringScansView: React.FC<MonitoringScansViewProps> = ({
               Run Real-World OSINT Scan
             </h2>
             <p className="text-xs text-slate-500 dark:text-slate-400 mt-1 leading-relaxed">
-              Queries {freeActiveCount} active free OSINT feeds (GitHub, Gravatar, StopForumSpam, crt.sh, IANA RDAP + DNS DoH, NVD CVE, CISA KEV, Hacker News, Wikipedia) plus any configured optional keys. Zero fabricated results.
+              Searches relevant public sources using the identifiers you authorize. Only genuine returned evidence is recorded; no synthetic findings are generated.
             </p>
             <div className="mt-4 space-y-2 text-xs border-t border-slate-100 dark:border-slate-800 pt-3">
               <div className="flex justify-between">
@@ -600,10 +480,6 @@ export const MonitoringScansView: React.FC<MonitoringScansViewProps> = ({
                 >
                   {user.liveScanReady ? 'Ready (Email + Selfie Approved)' : 'Locked (Verify Identity)'}
                 </span>
-              </div>
-              <div className="flex justify-between">
-                <span className="text-slate-500">Free Active Providers</span>
-                <span className="font-mono">{freeActiveCount} ready</span>
               </div>
               <div className="flex justify-between">
                 <span className="text-slate-500">Authorization Status</span>
@@ -1154,92 +1030,6 @@ export const MonitoringScansView: React.FC<MonitoringScansViewProps> = ({
             })}
           </div>
         )}
-      </section>
-
-      {/* Modular OSINT Provider Status & Quota Telemetry */}
-      <section className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6">
-        <div className="flex flex-wrap items-center justify-between gap-3 mb-4">
-          <div className="flex items-center gap-2">
-            <Activity className="w-4 h-4 text-[#15395A] dark:text-sky-400" />
-            <div>
-              <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
-                Modular OSINT Providers &amp; API Quota Monitor
-              </h2>
-              <p className="text-xs text-slate-500 dark:text-slate-400">
-                Rate-limited, cached external integrations. Missing paid keys or unavailable providers are always shown honestly.
-              </p>
-            </div>
-          </div>
-        </div>
-
-        <div className="overflow-x-auto">
-          <table className="w-full text-left text-xs">
-            <thead className="border-b border-slate-200 dark:border-slate-800 text-slate-500">
-              <tr>
-                <th className="py-2 pr-4 font-medium">Provider</th>
-                <th className="py-2 pr-4 font-medium">Tier / Key Status</th>
-                <th className="py-2 pr-4 font-medium">Rate / Free Limit</th>
-                <th className="py-2 pr-4 font-medium">Requests / Cache</th>
-                <th className="py-2 font-medium">Latest Status</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-              {providers.map((p) => (
-                <tr key={p.id}>
-                  <td className="py-2.5 pr-4">
-                    <div className="font-medium text-slate-900 dark:text-slate-100">{p.name}</div>
-                    <div className="text-[11px] text-slate-500">{p.categoryFocus}</div>
-                  </td>
-                  <td className="py-2.5 pr-4 whitespace-nowrap">
-                    {!p.requiresKey ? (
-                      <span className="text-emerald-700 dark:text-emerald-400 font-medium">
-                        Free · No key required
-                      </span>
-                    ) : p.configured ? (
-                      <span className="text-emerald-700 dark:text-emerald-400 font-medium">
-                        Configured ({p.keyEnvVar})
-                      </span>
-                    ) : p.isPaidTier ? (
-                      <span className="text-amber-600 dark:text-amber-400 font-medium">
-                        Paid key unset ({p.keyEnvVar})
-                      </span>
-                    ) : (
-                      <span className="text-amber-600 dark:text-amber-400 font-medium">
-                        Free key unset ({p.keyEnvVar})
-                      </span>
-                    )}
-                  </td>
-                  <td className="py-2.5 pr-4 text-slate-600 dark:text-slate-400 max-w-xs">
-                    {p.freeTierLimit}
-                    {p.rateLimitRemaining && (
-                      <span className="block font-mono text-[11px] text-slate-500">
-                        Remaining header: {p.rateLimitRemaining}
-                      </span>
-                    )}
-                  </td>
-                  <td className="py-2.5 pr-4 font-mono tabular-nums text-slate-600 dark:text-slate-300 whitespace-nowrap">
-                    {p.requestsToday} today / {p.cacheHits} cached
-                  </td>
-                  <td className="py-2.5">
-                    <div className="flex items-center gap-1.5">
-                      {p.lastStatus === 'ok' || p.lastStatus === 'ready' ? (
-                        <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
-                      ) : (
-                        <AlertTriangle className="w-3.5 h-3.5 text-amber-500 shrink-0" />
-                      )}
-                      <span className="font-mono capitalize">{p.lastStatus}</span>
-                    </div>
-                    {p.lastError && (
-                      <p className="text-[11px] text-slate-500 max-w-xs truncate" title={p.lastError}>
-                        {p.lastError}
-                      </p>
-                    )}
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
       </section>
 
       {/* Scan History Log */}

@@ -28,7 +28,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
   const [passkeys, setPasskeys] = useState<PasskeyRow[]>([]);
   const [newCodes, setNewCodes] = useState<string[] | null>(null);
-  const [googleStatus, setGoogleStatus] = useState<{ configured: boolean; reason: string } | null>(
+  const [googleStatus, setGoogleStatus] = useState<{ configured: boolean } | null>(
     null
   );
   const [msg, setMsg] = useState<string | null>(null);
@@ -45,9 +45,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
   useEffect(() => {
     loadPasskeys();
-    apiRequest<{ configured: boolean; reason: string }>('/api/auth/google/status')
+    apiRequest<{ configured: boolean }>('/api/auth/google/status')
       .then((res) => setGoogleStatus(res))
-      .catch(() => setGoogleStatus({ configured: false, reason: 'Status unavailable.' }));
+      .catch(() => setGoogleStatus({ configured: false }));
 
     const onMessage = (event: MessageEvent) => {
       if (event.origin !== window.location.origin) return;
@@ -328,6 +328,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       </div>
 
       {/* Optional Google OpenID Connect Linking */}
+      {(googleStatus?.configured || user.googleLinked) && (
       <section className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 flex flex-wrap items-center justify-between gap-4">
         <div className="space-y-1">
           <h2 className="text-base font-semibold">Optional Google OpenID Connect Sign-In</h2>
@@ -336,9 +337,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             <span className="font-medium text-slate-700 dark:text-slate-300">
               {user.googleLinked ? 'Linked to Google subject ID' : 'Not linked'}
             </span>
-            {googleStatus && !googleStatus.configured && (
-              <> · Server credentials (<span className="font-mono">GOOGLE_CLIENT_ID</span> / <span className="font-mono">GOOGLE_CLIENT_SECRET</span>) unset</>
-            )}
           </p>
         </div>
         <div className="flex items-center gap-2 shrink-0">
@@ -362,6 +360,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           )}
         </div>
       </section>
+      )}
 
       {/* Cascading Account Deletion */}
       <section className="rounded-xl border border-red-200 dark:border-red-900/60 bg-white dark:bg-slate-900 p-6 space-y-4">

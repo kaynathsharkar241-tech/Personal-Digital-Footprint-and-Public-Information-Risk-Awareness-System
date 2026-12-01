@@ -33,7 +33,7 @@ export const AuthView: React.FC<AuthViewProps> = ({ onAuthenticated }) => {
 
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [googleStatus, setGoogleStatus] = useState<{ configured: boolean; reason: string } | null>(
+  const [googleStatus, setGoogleStatus] = useState<{ configured: boolean } | null>(
     null
   );
 
@@ -44,9 +44,9 @@ export const AuthView: React.FC<AuthViewProps> = ({ onAuthenticated }) => {
   };
 
   useEffect(() => {
-    apiRequest<{ configured: boolean; reason: string }>('/api/auth/google/status')
+    apiRequest<{ configured: boolean }>('/api/auth/google/status')
       .then((res) => setGoogleStatus(res))
-      .catch(() => setGoogleStatus({ configured: false, reason: 'Status unavailable.' }));
+      .catch(() => setGoogleStatus({ configured: false }));
 
     const onMessage = (event: MessageEvent) => {
       if (event.origin !== window.location.origin) return;
@@ -297,7 +297,7 @@ export const AuthView: React.FC<AuthViewProps> = ({ onAuthenticated }) => {
               <div>
                 <h2 className="text-sm font-semibold">Real OSINT intelligence &amp; transparent coverage</h2>
                 <p className="text-sm text-slate-600 dark:text-slate-400">
-                  Every scan queries live public APIs only after explicit authorization, never fabricates results, and highlights any unavailable providers.
+                  Every scan uses real public information after your authorization. If a search is incomplete, missing results are never treated as proof that no exposure exists.
                 </p>
               </div>
             </div>
@@ -421,12 +421,12 @@ export const AuthView: React.FC<AuthViewProps> = ({ onAuthenticated }) => {
                 </button>
               </div>
 
-              <div className="pt-4 border-t border-slate-100 dark:border-slate-800 space-y-2">
-                <div className="flex flex-wrap items-center justify-between gap-3">
-                  <span className="text-xs font-medium text-slate-600 dark:text-slate-400">
-                    Optional Google OpenID Connect
-                  </span>
-                  {googleStatus?.configured ? (
+              {googleStatus?.configured && (
+                <div className="pt-4 border-t border-slate-100 dark:border-slate-800">
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <span className="text-xs font-medium text-slate-600 dark:text-slate-400">
+                      Optional Google sign-in
+                    </span>
                     <button
                       type="button"
                       disabled={loading}
@@ -435,20 +435,9 @@ export const AuthView: React.FC<AuthViewProps> = ({ onAuthenticated }) => {
                     >
                       Sign In with Google
                     </button>
-                  ) : (
-                    <span className="text-xs text-slate-500 dark:text-slate-400">
-                      Not configured on this host (optional)
-                    </span>
-                  )}
+                  </div>
                 </div>
-                {googleStatus && !googleStatus.configured && (
-                  <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                    Google Sign-In remains optional and disabled when{' '}
-                    <span className="font-mono">GOOGLE_CLIENT_ID</span> and{' '}
-                    <span className="font-mono">GOOGLE_CLIENT_SECRET</span> are unset. Use Password, Fallback PIN, Recovery Code, or Passkey above.
-                  </p>
-                )}
-              </div>
+              )}
             </form>
           ) : (
             <form onSubmit={handleRegister} className="space-y-4">

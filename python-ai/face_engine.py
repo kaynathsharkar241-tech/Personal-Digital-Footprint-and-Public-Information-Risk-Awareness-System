@@ -13,20 +13,27 @@ MODELS = Path(__file__).resolve().parent / "models"
 Image.MAX_IMAGE_PIXELS = 16_000_000
 cv2.setNumThreads(1)
 
+# One shared detector and threshold are used by inspection, liveness and SFace
+# feature extraction. A frame must not pass inspection at one threshold and
+# then be rejected by a stricter, separately-created detector.
+DETECTION_SCORE_THRESHOLD = 0.85
+DETECTION_NMS_THRESHOLD = 0.3
+DETECTION_TOP_K = 5000
+
 detector = cv2.FaceDetectorYN.create(
     str(MODELS / "face_detection_yunet_2023mar.onnx"),
     "",
     (320, 320),
-    0.85,
-    0.3,
-    5000
+    DETECTION_SCORE_THRESHOLD,
+    DETECTION_NMS_THRESHOLD,
+    DETECTION_TOP_K
 )
 
 def decode_image(encoded):
     raw = base64.b64decode(encoded, validate=True)
 
     if len(raw) > 5 * 1024 * 1024:
-        raise ValueError("Image exceeds 3 MB")
+        raise ValueError("Image exceeds 5 MB")
 
     with Image.open(io.BytesIO(raw)) as image:
         image = ImageOps.exif_transpose(image)
@@ -120,7 +127,14 @@ def main():
 if __name__ == "__main__":
     try:
         main()
-    except Exception:
+    except Exception as exc:
+        # Internal diagnostic only; never log image bytes or face data.
+        detail = str(exc).replace("\\n", " ")[:240]
+        print(
+            f"[biometric-inspection] error={type(exc).__name__}: {detail}",
+            file=sys.stderr,
+            flush=True,
+        )
         print(json.dumps({
             "status": "inconclusive",
             "reason": "Image processing failed"

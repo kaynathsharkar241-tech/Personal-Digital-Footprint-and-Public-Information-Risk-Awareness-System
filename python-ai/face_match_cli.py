@@ -1,39 +1,52 @@
 import json
 import sys
-from face_matcher import compare_faces
 
-MAX_INPUT = 9_000_000
+from face_matcher import compare_faces, compare_face_sequence
+
+MAX_INPUT = 18_000_000
+
 
 def main():
     try:
         raw = sys.stdin.read(MAX_INPUT + 1)
-
         if len(raw) > MAX_INPUT:
-            raise ValueError("Input too large.")
+            raise ValueError("comparison request exceeds the input limit")
 
         payload = json.loads(raw)
-
         enrolled = payload.get("enrolled")
-        camera = payload.get("camera")
+        if not isinstance(enrolled, str) or not enrolled:
+            raise ValueError("missing enrolled image")
 
-        if not isinstance(enrolled, str):
-            raise ValueError("Missing enrolled image.")
-
-        if not isinstance(camera, str):
-            raise ValueError("Missing camera image.")
-
-        if not enrolled or not camera:
-            raise ValueError("Empty image.")
-
-        result = compare_faces(enrolled, camera)
+        cameras = payload.get("cameras")
+        if cameras is not None:
+            if (
+                not isinstance(cameras, list)
+                or len(cameras) != 3
+                or any(not isinstance(frame, str) or not frame for frame in cameras)
+            ):
+                raise ValueError("exactly three camera frames are required")
+            result = compare_face_sequence(enrolled, cameras)
+        else:
+            camera = payload.get("camera")
+            if not isinstance(camera, str) or not camera:
+                raise ValueError("missing camera image")
+            result = compare_faces(enrolled, camera)
 
         print(json.dumps(result, allow_nan=False))
 
-    except Exception:
+    except Exception as exc:
+        detail = str(exc).replace("\\n", " ")[:240]
+        print(
+            f"[biometric-cli] error={type(exc).__name__}: {detail}",
+            file=sys.stderr,
+            flush=True,
+        )
         print(json.dumps({
             "status": "inconclusive",
-            "message": "Invalid facial comparison request."
+            "message": "Facial comparison could not be completed.",
+            "reasonCode": "invalid_comparison_request",
         }))
+
 
 if __name__ == "__main__":
     main()

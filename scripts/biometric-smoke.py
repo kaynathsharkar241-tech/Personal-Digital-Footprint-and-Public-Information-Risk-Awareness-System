@@ -19,7 +19,7 @@ import numpy as np
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'python-ai'))
-from face_matcher import compare_faces  # noqa: E402
+from face_matcher import compare_faces, compare_face_sequence  # noqa: E402
 
 
 def to_b64(image: np.ndarray, quality: int = 92) -> str:
@@ -79,6 +79,19 @@ def main() -> int:
     blank = np.zeros_like(image)
     no_face = compare_faces(reference, to_b64(blank))
     outcomes['blank_no_face'] = {'status': no_face.get('status')}
+    batch = compare_face_sequence(reference, [reference, reference, reference])
+    batch_scores = batch.get('cosineSimilarities')
+    batch_pass = (
+        batch.get('status') == 'compared'
+        and isinstance(batch_scores, list)
+        and len(batch_scores) == 3
+        and all(isinstance(score, (int, float)) and score >= args.threshold for score in batch_scores)
+    )
+    outcomes['three_frame_batch_same_subject'] = {
+        'status': batch.get('status'),
+        'cosineSimilarities': batch_scores,
+        'allFramesAboveProvisionalBenchmark': batch_pass,
+    }
     distinct_public_sample_count = 0
     different_public_sample_pass = True
     if args.nasa_sample:
@@ -103,7 +116,7 @@ def main() -> int:
               'results': outcomes}
     print(json.dumps(report, indent=2))
     successful = sum(outcomes[name].get('status') == 'compared' for name in cases)
-    return 0 if successful == 8 and no_face.get('status') == 'inconclusive' and different_public_sample_pass else 1
+    return 0 if successful == 8 and no_face.get('status') == 'inconclusive' and different_public_sample_pass and batch_pass else 1
 
 
 if __name__ == '__main__':

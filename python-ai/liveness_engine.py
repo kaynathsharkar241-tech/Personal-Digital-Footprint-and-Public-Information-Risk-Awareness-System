@@ -1,5 +1,6 @@
 import cv2
 import numpy as np
+import sys
 from face_engine import detector, decode_image
 
 def assess_frame(encoded):
@@ -68,7 +69,13 @@ def assess_sequence(frames):
             )
         }
 
-    except Exception:
+    except Exception as exc:
+        detail = str(exc).replace("\\n", " ")[:240]
+        print(
+            f"[biometric-liveness] error={type(exc).__name__}: {detail}",
+            file=sys.stderr,
+            flush=True,
+        )
         return {
             "status": "inconclusive",
             "reason": "Unable to assess facial movement"

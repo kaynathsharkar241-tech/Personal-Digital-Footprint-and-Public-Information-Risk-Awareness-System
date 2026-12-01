@@ -24,7 +24,11 @@
     "lockfile:check": "node scripts/check-lockfile.mjs"
   },
   "dependencies": {
+    "@capacitor/android": "^7.0.0",
+    "@capacitor/core": "^7.0.0",
+    "@capacitor/ios": "^7.0.0",
     "@google/genai": "^3.6.1",
+    "@privacymonitor/native-biometric": "file:mobile/native-biometric",
     "@simplewebauthn/browser": "^14.0.0",
     "@simplewebauthn/server": "^14.1.0",
     "@tailwindcss/vite": "^4.3.3",
@@ -36,14 +40,10 @@
     "nodemailer": "^10.6.1",
     "react": "^19.0.1",
     "react-dom": "^19.0.1",
-    "vite": "^8.3.0",
-    "vite-plugin-pwa": "^2.0.0",
-    "@capacitor/core": "^7.0.0",
-    "@capacitor/android": "^7.0.0",
-    "@capacitor/ios": "^7.0.0",
-    "@privacymonitor/native-biometric": "file:mobile/native-biometric"
+    "vite": "^8.3.0"
   },
   "devDependencies": {
+    "@capacitor/cli": "^7.0.0",
     "@types/express": "^4.17.21",
     "@types/node": "^22.14.0",
     "@types/nodemailer": "^8.0.2",
@@ -54,7 +54,7 @@
     "tailwindcss": "^4.3.3",
     "tsx": "^4.21.0",
     "typescript": "^7.0.2",
-    "@capacitor/cli": "^7.0.0"
+    "vite-plugin-pwa": "^2.0.0"
   },
   "allowScripts": {
     "esbuild@0.28.2": true,

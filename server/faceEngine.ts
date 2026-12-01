@@ -33,6 +33,7 @@ export function inspectFace(
     });
 
     let output = '';
+    let stderrOutput = '';
 
     const timer = setTimeout(() => {
       child.kill('SIGKILL');
@@ -50,10 +51,15 @@ export function inspectFace(
       }
     });
 
-    child.stderr.on('data', () => {});
+    child.stderr.on('data', (data) => {
+      if (stderrOutput.length < 4000) {
+        stderrOutput += data.toString().slice(0, 4000 - stderrOutput.length);
+      }
+    });
 
-    child.on('error', () => {
+    child.on('error', (error: NodeJS.ErrnoException) => {
       clearTimeout(timer);
+      console.error('[biometric] Face inspection process could not start:', error.code || error.name);
       resolve({
         status: 'inconclusive',
         reason: 'Image processing engine unavailable'
@@ -64,6 +70,9 @@ export function inspectFace(
 
     child.on('close', (code) => {
       clearTimeout(timer);
+      if (stderrOutput.trim()) {
+        console.error('[biometric] Face inspection diagnostic:', stderrOutput.trim().slice(0, 2000));
+      }
 
       try {
         if (code !== 0) throw new Error();
@@ -126,6 +135,7 @@ export function assessMovement(
     );
 
     let output = '';
+    let stderrOutput = '';
 
     const timer = setTimeout(() => {
       child.kill('SIGKILL');
@@ -140,17 +150,25 @@ export function assessMovement(
       }
     });
 
-    child.stderr.on('data', () => {});
+    child.stderr.on('data', data => {
+      if (stderrOutput.length < 4000) {
+        stderrOutput += data.toString().slice(0, 4000 - stderrOutput.length);
+      }
+    });
 
     child.stdin.on('error', () => {});
 
-    child.on('error', () => {
+    child.on('error', (error: NodeJS.ErrnoException) => {
       clearTimeout(timer);
+      console.error('[biometric] Liveness process could not start:', error.code || error.name);
       resolve(failure('Movement engine unavailable'));
     });
 
     child.on('close', code => {
       clearTimeout(timer);
+      if (stderrOutput.trim()) {
+        console.error('[biometric] Liveness diagnostic:', stderrOutput.trim().slice(0, 2000));
+      }
 
       try {
         if (code !== 0) throw new Error();

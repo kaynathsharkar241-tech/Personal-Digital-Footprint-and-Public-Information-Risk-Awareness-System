@@ -1,6 +1,6 @@
 import { validateEnrollmentSelfie } from './enrollmentValidation.ts';
 import { evaluateBiometricVerification } from './biometricDecision.ts';
-import { compareEnrolledFace } from './faceMatcher.ts';
+import { compareEnrolledFace, compareEnrolledFaceSequence } from './faceMatcher.ts';
 import crypto from 'node:crypto';
 import { inspectFace, assessMovement } from './faceEngine.ts';
 import {
@@ -44,7 +44,6 @@ import {
   screenFaceSimilarityWithAI,
 } from './gemini.ts';
 import { CATEGORIES, QUESTIONS, RESPONSE_GUIDES, computePriority } from './scanner.ts';
-import { getProviderCatalog } from './providers/registry.ts';
 import { SOCIAL_PLATFORMS } from './providers/socialPlatforms.ts';
 import { checkPwnedPasswordRange } from './providers/threatWebOsint.ts';
 import {
@@ -360,39 +359,48 @@ function enrichScanSummary(scanRow: {
   provider_summary: string;
   authorized_at: string;
 }) {
+  // Provider-level telemetry remains in the database for server-side operations.
+  // The user API receives only a generic coverage state, never provider names,
+  // API-key configuration, quota data, or raw provider error messages.
   const parsedSummary = safeParseJsonArray<{
-    providerId?: string;
-    providerName?: string;
     status?: string;
-    message?: string;
-    categoryFocus?: string;
-    findingsCount?: number;
-    cached?: boolean;
-    latencyMs?: number;
-    requiresKey?: boolean;
-    keyEnvVar?: string;
   }>(scanRow.provider_summary);
 
   const unavailableCount = parsedSummary.filter(
-    (p) => p.status === 'unavailable' || p.status === 'error' || p.status === 'rate_limited'
+    (provider) =>
+      provider.status === 'unavailable' ||
+      provider.status === 'error' ||
+      provider.status === 'rate_limited'
   ).length;
-  const skippedProviders = parsedSummary
-    .filter((p) => p.status === 'skipped')
-    .map((p) => ({
-      providerId: p.providerId || '',
-      providerName: p.providerName || 'Unknown Provider',
-      reason: p.message || 'Skipped for missing required identifier',
-    }));
+  const skippedCount = parsedSummary.filter(
+    (provider) => provider.status === 'skipped'
+  ).length;
+
+  const failed = /(?:scan|worker).*failed/i.test(scanRow.status);
+  const coverageStatus = failed
+    ? 'failed'
+    : unavailableCount > 0
+      ? 'partial'
+      : skippedCount > 0
+        ? 'some_checks_skipped'
+        : 'complete';
+
+  const status = failed
+    ? 'Failed'
+    : coverageStatus === 'partial'
+      ? 'Completed with partial coverage'
+      : coverageStatus === 'some_checks_skipped'
+        ? 'Completed with some checks skipped'
+        : 'Completed';
 
   return {
-    ...scanRow,
-    providerSummary: parsedSummary,
-    incompleteCoverage: unavailableCount > 0,
-    unavailableCount,
-    skippedCount: skippedProviders.length,
-    hasSkippedProviders: skippedProviders.length > 0,
-    skippedProviders,
-    totalProviders: parsedSummary.length,
+    id: scanRow.id,
+    created_at: scanRow.created_at,
+    mode: scanRow.mode,
+    status,
+    findings_count: scanRow.findings_count,
+    authorized_at: scanRow.authorized_at,
+    coverageStatus,
   };
 }
 
@@ -476,25 +484,16 @@ export async function createApp(options?: {
     message: 'Too many sensitive account verification failures. Try again later.',
   });
 
-  // Health
+  // Minimal public health response. Provider names, key configuration,
+  // quotas and internal service telemetry are deliberately not exposed.
   app.get('/api/health', (_req, res) => {
-    const catalog = getProviderCatalog();
-    const sched = getSchedulerStatus();
-    res.json({
-      ok: true,
-      freeProvidersAvailable: catalog.filter((p) => !p.isPaidTier && p.configured).length,
-      totalProviders: catalog.length,
-      urlhausConfigured: Boolean(process.env.URLHAUS_AUTH_KEY?.trim()),
-      githubTokenConfigured: Boolean(process.env.GITHUB_TOKEN?.trim()),
-      nvdKeyConfigured: Boolean(process.env.NVD_API_KEY?.trim()),
-      braveConfigured: Boolean(process.env.BRAVE_API_KEY?.trim()),
-      hibpConfigured: Boolean(process.env.HIBP_API_KEY?.trim()),
-      schedulerActive: sched.active,
-    });
+    res.json({ ok: true });
   });
 
-  app.get('/api/providers/status', requireAuth, (_req: AuthedRequest, res) => {
-    res.json({ providers: getProviderCatalog() });
+  // The former provider-status endpoint is intentionally unavailable to
+  // authenticated users as well as anonymous callers.
+  app.all('/api/providers/status', (_req, res) => {
+    res.status(404).json({ error: 'Not found.' });
   });
 
   app.get('/api/scheduler/status', requireAuth, (req: AuthedRequest, res) => {
@@ -1147,19 +1146,14 @@ export async function createApp(options?: {
   // --- Optional Google OpenID Connect Authentication (never mandatory; requires GOOGLE_CLIENT_ID + GOOGLE_CLIENT_SECRET) ---
   app.get('/api/auth/google/status', (_req, res) => {
     const cfg = getGoogleOAuthConfig();
-    res.json({
-      configured: cfg.configured,
-      reason: cfg.configured
-        ? 'Google OpenID Connect configured.'
-        : 'GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET are not set in environment.',
-    });
+    res.json({ configured: cfg.configured });
   });
 
   app.get('/api/auth/google/url', (req: AuthedRequest, res) => {
     const cfg = getGoogleOAuthConfig();
     if (!cfg.configured) {
       res.status(503).json({
-        error: 'Google OAuth is not configured on this server (GOOGLE_CLIENT_ID / GOOGLE_CLIENT_SECRET unset).',
+        error: 'Google sign-in is currently unavailable. Please use another sign-in method.',
       });
       return;
     }
@@ -1743,24 +1737,26 @@ try {
       return;
     }
 
-    const similarities: number[] = [];
+    let similarities: number[] = [];
 
     try {
-      for (const frame of parsedFrames) {
-        const result = await compareEnrolledFace(
-          reference.toString('base64'),
-          frame.buffer.toString('base64')
-        );
+      // Compare all three frames in one Python process. YuNet and SFace are
+      // loaded once, and the same YuNet detector/threshold is reused for
+      // enrollment inspection, liveness and SFace feature extraction.
+      const comparison = await compareEnrolledFaceSequence(
+        reference.toString('base64'),
+        parsedFrames.map((frame) => frame.buffer.toString('base64'))
+      );
 
-        if (result.status !== 'compared') {
-          res.status(422).json({
-            error: 'Facial comparison could not be completed.'
-          });
-          return;
-        }
-
-        similarities.push(result.cosineSimilarity);
+      if (comparison.status !== 'compared') {
+        res.status(422).json({
+          error:
+            'Facial comparison could not be completed. Keep your face centered, clearly lit, and fully visible, then try again.'
+        });
+        return;
       }
+
+      similarities = comparison.cosineSimilarities;
     } finally {
       reference.fill(0);
     }
@@ -2051,10 +2047,24 @@ try {
        LEFT JOIN identity_assets a ON a.id = r.asset_id AND a.user_id = r.user_id
        WHERE r.user_id = ? ORDER BY r.created_at DESC, r.id DESC LIMIT 100`
     ).all(req.userId!);
-    const runs = db.prepare(
-      `SELECT id, provider, status, result_count, message, created_at
+    const storedRuns = db.prepare(
+      `SELECT id, status, result_count, created_at
        FROM image_discovery_runs WHERE user_id = ? ORDER BY id DESC LIMIT 20`
-    ).all(req.userId!);
+    ).all(req.userId!) as Array<{
+      id: number;
+      status: string;
+      result_count: number;
+      created_at: string;
+    }>;
+    const runs = storedRuns.map((run) => ({
+      id: run.id,
+      status: run.status === 'ok' ? 'completed' : 'unavailable',
+      result_count: run.result_count,
+      message: run.status === 'ok'
+        ? 'Public image search completed.'
+        : 'Public image search could not be completed. Please try again later.',
+      created_at: run.created_at,
+    }));
     res.json({ results, runs });
   });
 
@@ -2078,8 +2088,7 @@ try {
     const engineId = process.env.GOOGLE_CSE_ID?.trim();
     if (!apiKey || !engineId) {
       res.status(503).json({
-        error: 'Image discovery is unavailable: configure GOOGLE_API_KEY and GOOGLE_CSE_ID. No search was performed.',
-        providerStatus: 'unavailable',
+        error: 'Public image search is currently unavailable. No search was performed. Please try again later.',
       });
       return;
     }
@@ -2342,7 +2351,6 @@ try {
         last_scheduled_scan_at: null,
       },
       email: state?.email ?? '',
-      providers: getProviderCatalog(),
       liveScanReady: state?.liveScanReady ?? false,
       scheduler: getSchedulerStatus(req.userId!),
     });
@@ -2450,14 +2458,34 @@ try {
 
     try {
       const result = await executeScanForUser(userId, 'live', authorizedAt);
-      res.json(result);
+      const coverageStatus = result.incompleteCoverage
+        ? 'partial'
+        : result.hasSkippedProviders
+          ? 'some_checks_skipped'
+          : 'complete';
+
+      // Return only user-relevant scan outcomes. Detailed provider telemetry is
+      // retained server-side and is not exposed through the public API.
+      res.json({
+        ok: true,
+        scanId: result.scanId,
+        mode: result.mode,
+        newFindings: result.newFindings,
+        totalReturned: result.totalReturned,
+        coverageStatus,
+      });
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'OSINT scan failed.';
+      console.error(
+        '[osint] Live scan failed:',
+        err instanceof Error ? err.name : 'UnknownError'
+      );
       db.prepare(
         `INSERT INTO scans (user_id, created_at, mode, status, findings_count, provider_summary, authorized_at)
-         VALUES (?, ?, 'live', ?, 0, '[]', ?)`
-      ).run(userId, now, `Scan failed: ${msg.slice(0, 180)}`, authorizedAt);
-      res.status(503).json({ error: msg });
+         VALUES (?, ?, 'live', 'Scan failed', 0, '[]', ?)`
+      ).run(userId, now, authorizedAt);
+      res.status(503).json({
+        error: 'Monitoring scan could not be completed. Please try again later.',
+      });
     }
   });
 

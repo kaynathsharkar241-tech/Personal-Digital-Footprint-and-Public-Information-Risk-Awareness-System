@@ -106,7 +106,7 @@ describe('OSINT Provider Coverage, Scheduled Worker & Live Free API Tests', () =
     );
   });
 
-  it('reports skipped providers accurately when optional domain/username inputs are omitted', async () => {
+  it('reports incomplete coverage when optional identifiers are omitted', async () => {
     const saveMon = await apiFetch(baseUrl, '/api/monitoring', {
       method: 'PUT',
       token: userToken,
@@ -129,22 +129,25 @@ describe('OSINT Provider Coverage, Scheduled Worker & Live Free API Tests', () =
     });
     assert.equal(scanRes.status, 200);
     assert.equal(scanRes.data.ok, true);
-    assert.ok(scanRes.data.skippedCount > 0, 'Should report skipped providers when domains/username are blank');
-    assert.equal(scanRes.data.hasSkippedProviders, true);
-    assert.ok(Array.isArray(scanRes.data.skippedProviders));
-    assert.ok(
-      scanRes.data.skippedProviders.some((p: { providerId: string }) => p.providerId === 'crtsh')
+    assert.equal(
+      scanRes.data.coverageStatus,
+      'partial',
+      'Scan should report skipped checks when optional identifiers are omitted'
     );
 
-    // Dashboard & /api/findings must also include skippedCount and skippedProviders
-    const dash = await apiFetch(baseUrl, '/api/dashboard', { token: userToken });
-    assert.equal(dash.status, 200);
-    assert.ok(dash.data.lastScan.skippedCount > 0);
-    assert.ok(Array.isArray(dash.data.lastScan.skippedProviders));
+    const dash = await apiFetch(baseUrl, '/api/dashboard', {
+      token: userToken,
+    });
 
-    const findRes = await apiFetch(baseUrl, '/api/findings', { token: userToken });
+    assert.equal(dash.status, 200);
+    assert.equal(dash.data.lastScan.coverageStatus, 'partial');
+
+    const findRes = await apiFetch(baseUrl, '/api/findings', {
+      token: userToken,
+    });
+
     assert.equal(findRes.status, 200);
-    assert.ok(findRes.data.scans[0].skippedCount > 0);
+    assert.equal(findRes.data.scans[0].coverageStatus, 'partial');
   });
 
   it('executes scheduled scan worker runDueScheduledScansOnce() and verifies live free OSINT APIs', async () => {
@@ -180,10 +183,55 @@ describe('OSINT Provider Coverage, Scheduled Worker & Live Free API Tests', () =
     const latestScan = findRes.data.scans[0];
     assert.equal(latestScan.mode, 'scheduled');
 
-    const statusMap = new Map<string, { status: string; findingsCount: number; message: string }>(
-      (latestScan.providerSummary as Array<{ providerId: string; status: string; findingsCount: number; message: string }>).map(
-        (p) => [p.providerId, { status: p.status, findingsCount: p.findingsCount, message: p.message }]
-      )
+    assert.equal(
+      latestScan.providerSummary,
+      undefined,
+      'User-facing scan history must not expose provider-level telemetry'
+    );
+    assert.ok(
+      ['complete', 'partial', 'some_checks_skipped', 'failed'].includes(latestScan.coverageStatus),
+      'User-facing scan history should expose only a generic coverage state'
+    );
+
+    const { db } = await import('../server/db.ts');
+    const internalScan = db.prepare(
+      'SELECT provider_summary FROM scans WHERE id = ? AND user_id = ?'
+    ).get(latestScan.id, userId) as { provider_summary: string } | undefined;
+    assert.ok(internalScan, 'Provider telemetry must remain available internally');
+    const internalSummary = JSON.parse(internalScan.provider_summary) as Array<{
+      providerId: string;
+      status: string;
+      findingsCount: number;
+      message: string;
+    }>;
+    const statusMap = new Map(
+      internalSummary.map((provider) => [
+        provider.providerId,
+        {
+          status: provider.status,
+          findingsCount: provider.findingsCount,
+          message: provider.message,
+        },
+      ])
+    );
+
+    const providerStatusApi = await apiFetch(baseUrl, '/api/providers/status', {
+      token: userToken,
+    });
+    assert.equal(
+      providerStatusApi.status,
+      404,
+      'Provider status endpoint must not be exposed to ordinary authenticated users'
+    );
+
+    const monitoringApi = await apiFetch(baseUrl, '/api/monitoring', {
+      token: userToken,
+    });
+    assert.equal(monitoringApi.status, 200);
+    assert.equal(
+      Object.hasOwn(monitoringApi.data, 'providers'),
+      false,
+      'Monitoring setup API must not expose provider catalog or key status'
     );
     for (const id of ['github', 'gravatar', 'stopforumspam', 'rdap_dns', 'nvd_cve', 'cisa_kev', 'hn_algolia', 'wikipedia']) {
       assert.equal(statusMap.get(id)?.status, 'ok', `Expected live free provider ${id} to return status=ok, got ${JSON.stringify(statusMap.get(id))}`);

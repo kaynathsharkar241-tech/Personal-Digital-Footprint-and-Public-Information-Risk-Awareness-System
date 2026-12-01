@@ -101,6 +101,11 @@ The provisional development threshold is `0.363`, based on OpenCV's
 published SFace LFW benchmark. This is **not** a threshold calibrated
 or validated on Privacy Monitor's deployment population.
 
+For Render deployments, `.env.example` is documentation only and is not
+loaded automatically. Add `SFACE_COSINE_THRESHOLD=0.363` in the service's
+Environment settings if this provisional reference is the selected test
+configuration. The Dockerfile sets `FACE_PYTHON_PATH=/usr/local/bin/python`.
+
 Official reference:
 https://docs.opencv.org/4.x/d0/dd4/tutorial_dnn_face.html
 

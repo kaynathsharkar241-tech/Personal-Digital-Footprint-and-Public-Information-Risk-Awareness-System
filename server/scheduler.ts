@@ -255,16 +255,12 @@ export async function executeScanForUser(
     ? 'Scheduled OSINT scan'
     : 'Live OSINT scan';
 
-  const coverageNote = scanOutcome.incompleteCoverage
-    ? ' Provider coverage was incomplete.'
-    : scanOutcome.hasSkippedProviders
-    ? ' Some provider checks were skipped.'
-    : '';
-
   const notificationBody =
-    `${label} completed: ${inserted} new potential finding(s) recorded. ` +
-    `${parts.join('; ')}.${coverageNote} ` +
-    'Review evidence before confirming an exposure.';
+    `${label} completed: ${inserted} new potential finding(s) recorded.` +
+    (scanOutcome.incompleteCoverage || scanOutcome.hasSkippedProviders
+      ? ' Some checks could not be completed, so results may be incomplete.'
+      : '') +
+    ' Review evidence before confirming an exposure.';
 
   db.prepare(
     'INSERT INTO notifications (user_id, body, created_at) VALUES (?, ?, ?)'

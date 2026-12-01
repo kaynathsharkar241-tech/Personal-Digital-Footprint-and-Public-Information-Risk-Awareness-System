@@ -23,8 +23,7 @@ interface DiscoveryResult {
 }
 interface DiscoveryRun {
   id: number;
-  provider: string;
-  status: string;
+  status: 'completed' | 'unavailable';
   result_count: number;
   message: string;
   created_at: string;
@@ -217,7 +216,7 @@ export const IdentityManagerView: React.FC = () => {
           <h3 className="text-sm font-semibold">Public Image Discovery</h3>
         </div>
         <p className="text-xs leading-relaxed text-slate-600 dark:text-slate-300">
-          Searches Google Programmable Search Images using the selected text identifiers. This is text-based public image discovery, not reverse-image facial recognition. It requires your email and local biometric enrollment to be verified, plus GOOGLE_API_KEY and GOOGLE_CSE_ID in your server environment.
+          Searches public images using your selected text identifiers. This is text-based public image discovery, not reverse-image facial recognition. It requires your email and local biometric enrollment to be verified.
         </p>
         <label className="flex items-start gap-2 text-xs text-slate-600 dark:text-slate-300">
           <input type="checkbox" checked={searchConsent} onChange={(event) => setSearchConsent(event.target.checked)} className="mt-0.5" />
@@ -226,7 +225,7 @@ export const IdentityManagerView: React.FC = () => {
         <button type="button" onClick={() => void runDiscovery()} disabled={busy || selectedIds.length === 0 || !searchConsent} className="inline-flex items-center gap-2 rounded-lg bg-[#15395A] px-4 py-2.5 text-xs font-medium text-white disabled:opacity-50">
           <Search className="h-3.5 w-3.5" /> {busy ? 'Searching…' : 'Search public images'}
         </button>
-        <p className="text-[11px] text-slate-500">Limit: 3 searches per hour. Search results are possible matches, not proof of identity or image misuse. Provider unavailability is reported; no synthetic results are created.</p>
+        <p className="text-[11px] text-slate-500">Search results are possible matches, not proof of identity or image misuse. Searches are rate-limited, and unavailable searches are not replaced with synthetic results.</p>
       </section>
 
       <section className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 space-y-4">
@@ -253,7 +252,7 @@ export const IdentityManagerView: React.FC = () => {
       {runs.length > 0 && (
         <section className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 space-y-2">
           <h3 className="text-sm font-semibold">Recent image searches</h3>
-          {runs.map((run) => <div key={run.id} className="border-b border-slate-100 py-2 text-xs last:border-0 dark:border-slate-800"><div className="flex justify-between gap-3"><span className="font-medium">{run.provider}</span><span className="text-slate-500">{run.result_count} result(s)</span></div><p className="mt-1 text-slate-500">{run.message}</p><p className="mt-1 text-[10px] text-slate-400">{run.created_at}</p></div>)}
+          {runs.map((run) => <div key={run.id} className="border-b border-slate-100 py-2 text-xs last:border-0 dark:border-slate-800"><div className="flex justify-between gap-3"><span className="font-medium">Public image search</span><span className="text-slate-500">{run.result_count} result(s)</span></div><p className="mt-1 text-slate-500">{run.message}</p><p className="mt-1 text-[10px] text-slate-400">{run.created_at}</p></div>)}
         </section>
       )}
     </div>

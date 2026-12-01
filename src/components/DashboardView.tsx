@@ -122,12 +122,9 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
       ? 'Moderate exposure'
       : 'Lower exposure';
 
-  const incompleteProviders =
-    data.lastScan?.providerSummary?.filter(
-      (p) => p.status === 'unavailable' || p.status === 'error' || p.status === 'rate_limited'
-    ) ?? [];
-  const skippedProviders =
-    data.lastScan?.providerSummary?.filter((p) => p.status === 'skipped') ?? [];
+  const hasIncompleteScanCoverage =
+    data.lastScan?.coverageStatus === 'partial' ||
+    data.lastScan?.coverageStatus === 'some_checks_skipped';
 
   return (
     <div className="space-y-8">
@@ -179,42 +176,14 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
         </div>
       )}
 
-      {(incompleteProviders.length > 0 || skippedProviders.length > 0) && (
-        <div className="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-amber-300 dark:border-amber-800 bg-amber-50/70 dark:bg-amber-950/30 px-5 py-4">
-          <div className="flex items-start gap-3">
-            <AlertTriangle className="w-5 h-5 text-amber-600 dark:text-amber-400 mt-0.5 shrink-0" />
-            <div className="space-y-1">
-              <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-                {incompleteProviders.length > 0
-                  ? `Incomplete OSINT Coverage (${incompleteProviders.length} unavailable/failed, ${skippedProviders.length} skipped)`
-                  : `${skippedProviders.length} OSINT Check(s) Skipped Due to Missing Identifiers`}
-              </h2>
-              {incompleteProviders.length > 0 && (
-                <p className="text-xs text-slate-600 dark:text-slate-300">
-                  Unavailable or errored sources:{' '}
-                  <span className="font-mono">
-                    {incompleteProviders.map((p) => `${p.providerName} (${p.status})`).join('; ')}
-                  </span>
-                </p>
-              )}
-              {skippedProviders.length > 0 && (
-                <p className="text-xs text-slate-600 dark:text-slate-300">
-                  Skipped checks:{' '}
-                  <span className="font-mono">
-                    {skippedProviders.map((p) => `${p.providerName}: ${p.message}`).join('; ')}
-                  </span>
-                </p>
-              )}
-            </div>
-          </div>
-          <button
-            type="button"
-            onClick={() => onNavigate('monitoring')}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-amber-400 dark:border-amber-700 bg-white dark:bg-slate-900 px-3.5 py-2 text-xs font-medium hover:bg-amber-50 dark:hover:bg-slate-800 whitespace-nowrap shrink-0 cursor-pointer"
-          >
-            Inspect Coverage &amp; Quotas
-            <ArrowRight className="w-3.5 h-3.5" />
-          </button>
+      {hasIncompleteScanCoverage && (
+        <div className="rounded-xl border border-amber-300 dark:border-amber-800 bg-amber-50/70 dark:bg-amber-950/30 px-5 py-4">
+          <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+            Some monitoring checks could not be completed
+          </h2>
+          <p className="mt-1 text-xs text-slate-600 dark:text-slate-300">
+            Results may not cover every relevant public source. An incomplete scan should not be interpreted as proof that no exposure exists.
+          </p>
         </div>
       )}
 
@@ -386,7 +355,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             <div className="mt-5 space-y-4">
               <div>
                 <div className="flex justify-between text-xs font-medium mb-1">
-                  <span>Provider Evidence Weight</span>
+                  <span>Source Evidence Weight</span>
                   <span className="font-mono tabular-nums">
                     {weights.confidence_weight.toFixed(2)}
                   </span>

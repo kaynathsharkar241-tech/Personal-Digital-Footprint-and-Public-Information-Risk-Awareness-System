@@ -1,3 +1,5 @@
+
+
 import { utcNow } from '../db.ts';
 import {
   ProviderRateLimitError,
@@ -11,20 +13,21 @@ import {
 import type { NormalizedFinding, OsintProvider, ProviderResult, ScanContext } from './types.ts';
 
 function getTargetDomains(ctx: ScanContext): string[] {
-  const set = new Set<string>();
-  for (const d of ctx.domains) {
-    const norm = normalizeDomain(d);
-    if (norm) set.add(norm);
-  }
-  const emailDomain = ctx.email.split('@')[1];
-  if (emailDomain) {
-    const norm = normalizeDomain(emailDomain);
-    if (norm && !isConsumerEmailDomain(norm)) {
-      set.add(norm);
+  const domains = new Set<string>();
+
+  for (const domain of ctx.domains) {
+    const normalized = normalizeDomain(domain);
+
+    if (normalized && !isConsumerEmailDomain(normalized)) {
+      domains.add(normalized);
     }
   }
-  return Array.from(set).slice(0, 3);
+
+  return Array.from(domains).slice(0, 3);
 }
+
+
+
 
 export const crtshProvider: OsintProvider = {
   id: 'crtsh',

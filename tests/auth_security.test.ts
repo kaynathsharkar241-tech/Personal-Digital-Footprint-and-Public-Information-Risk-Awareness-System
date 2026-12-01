@@ -65,6 +65,12 @@ describe('Security, Authentication, Encryption & Consent Tests', () => {
     assert.ok(csp.includes("default-src 'self'"));
     assert.ok(csp.includes("object-src 'none'"));
     assert.ok(csp.includes('frame-ancestors'));
+    const healthBody = await res.json();
+    assert.deepEqual(
+      healthBody,
+      { ok: true },
+      'Public health endpoint must not disclose provider names, key configuration, or quota telemetry'
+    );
   });
 
   it('registers user, confirms email, checks resend cooldown, encrypts/decrypts selfie & evidence, and isolates users (IDOR)', async () => {
