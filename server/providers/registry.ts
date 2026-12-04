@@ -18,10 +18,12 @@ import { tavilySearchProvider } from './tavily.ts';
 import { xposedOrNotProvider } from './xposedornot.ts';
 import { googleCustomSearchProvider } from './googleCustomSearch.ts';
 import { socialPlatformSearchProvider } from './socialPlatforms.ts';
+import { SERP_PROVIDERS, SERP_PROVIDER_IDS, canonicalUrl } from './serpApis.ts';
 
 export const OSINT_PROVIDERS: OsintProvider[] = [
   tavilySearchProvider,
   googleCustomSearchProvider,
+  ...SERP_PROVIDERS,
   socialPlatformSearchProvider,
   xposedOrNotProvider,
   githubProvider,
@@ -138,6 +140,9 @@ export async function runOsintScan(ctx: ScanContext): Promise<{
   const settled = await Promise.allSettled(OSINT_PROVIDERS.map((provider) => provider.run(ctx)));
   const providerResults: ProviderResult[] = [];
   const findings: NormalizedFinding[] = [];
+  // Several Google-results providers can return the same page. Keep the first
+  // copy so one page is recorded once, not once per provider.
+  const serpUrlsSeen = new Set<string>();
 
   for (let i = 0; i < settled.length; i++) {
     const p = OSINT_PROVIDERS[i];
@@ -152,7 +157,14 @@ export async function runOsintScan(ctx: ScanContext): Promise<{
       ]);
 
       if (!contextualProviders.has(p.id)) {
-        findings.push(...res.value.findings);
+        for (const finding of res.value.findings) {
+          if (SERP_PROVIDER_IDS.has(p.id)) {
+            const key = canonicalUrl(finding.sourceUrl);
+            if (serpUrlsSeen.has(key)) continue;
+            serpUrlsSeen.add(key);
+          }
+          findings.push(finding);
+        }
       }
     } else {
       providerResults.push({

@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { ImagePlus, ShieldCheck, Trash2, Upload } from 'lucide-react';
+import { ExternalLink, ImagePlus, ScanFace, ShieldCheck, Trash2, Upload } from 'lucide-react';
 import { apiRequest } from '../lib/api.ts';
 import { photoFileToJpeg } from '../lib/image.ts';
 import type { MonitoringPhoto, UserState } from '../lib/types.ts';
@@ -17,6 +17,7 @@ export const PhotosView: React.FC<PhotosViewProps> = ({
   onRefreshDashboard,
 }) => {
   const [photos, setPhotos] = useState<MonitoringPhoto[]>([]);
+  const [faceSearchConfigured, setFaceSearchConfigured] = useState(true);
   const [label, setLabel] = useState('');
   const [previewDataUrl, setPreviewDataUrl] = useState('');
   const [uploading, setUploading] = useState(false);
@@ -25,8 +26,9 @@ export const PhotosView: React.FC<PhotosViewProps> = ({
 
   const loadPhotos = async () => {
     try {
-      const res = await apiRequest<{ photos: MonitoringPhoto[] }>('/api/photos');
+      const res = await apiRequest<{ photos: MonitoringPhoto[]; faceSearchConfigured?: boolean }>('/api/photos');
       setPhotos(res.photos);
+      setFaceSearchConfigured(res.faceSearchConfigured !== false);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to load monitoring photos.');
     }
@@ -35,6 +37,16 @@ export const PhotosView: React.FC<PhotosViewProps> = ({
   useEffect(() => {
     loadPhotos();
   }, []);
+
+  // While a face search is running in the background, refresh every few seconds.
+  const searchInProgress = photos.some(
+    (p) => p.face_search_status === 'pending' || p.face_search_status === 'searching'
+  );
+  useEffect(() => {
+    if (!searchInProgress) return;
+    const timer = window.setInterval(loadPhotos, 5000);
+    return () => window.clearInterval(timer);
+  }, [searchInProgress]);
 
   const handleToggleAiConsent = async (consent: boolean) => {
     setError(null);
@@ -83,6 +95,7 @@ export const PhotosView: React.FC<PhotosViewProps> = ({
         matchResult: string;
         matchReason: string;
         matchConfidence: number | null;
+        faceSearchStatus?: string;
       }>('/api/photos', {
         method: 'POST',
         body: JSON.stringify({
@@ -93,7 +106,10 @@ export const PhotosView: React.FC<PhotosViewProps> = ({
       setPreviewDataUrl('');
       setLabel('');
       setMsg(
-        `Encrypted photo uploaded. automatic verification: ${res.matchResult} — ${res.matchReason}`
+        `Encrypted photo uploaded. Automatic verification: ${res.matchResult} — ${res.matchReason}` +
+          (res.faceSearchStatus === 'pending'
+            ? ' Searching the web for your face now; results will appear on the photo.'
+            : '')
       );
       await loadPhotos();
       onRefreshDashboard();
@@ -136,6 +152,13 @@ export const PhotosView: React.FC<PhotosViewProps> = ({
           </h2>
           <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 leading-relaxed">
             Upload monitoring photographs to your encrypted vault. When your biometric enrollment is verified, the application can compare a photograph with your enrolled reference using local YuNet and SFace processing. Optional Google Gemini screening requires separate consent. A facial similarity result is not proof of identity or image misuse.
+          </p>
+          <p className="text-xs text-slate-500 dark:text-slate-400 mt-1.5 leading-relaxed flex items-start gap-1.5">
+            <ScanFace className="w-3.5 h-3.5 mt-0.5 shrink-0" />
+            <span>
+              <strong>Face search:</strong> each new photo verified as your face is searched for online. The app looks up public photos for your monitored name and username, then compares the faces in them with the face in your photo on this server. Your photo and face data never leave the server; only your name and username are sent to the search provider.
+              {!faceSearchConfigured && ' Face search is not set up on this server yet (no image search API key).'}
+            </span>
           </p>
         </div>
 
@@ -292,6 +315,7 @@ export const PhotosView: React.FC<PhotosViewProps> = ({
                       </p>
                     )}
                   </div>
+                  <FaceSearchSummary photo={p} />
                   <div className="font-mono text-[11px] text-slate-400 tabular-nums pt-2 border-t border-slate-100 dark:border-slate-800">
                     Uploaded {p.created_at.slice(0, 16).replace('T', ' ')}
                   </div>
@@ -301,6 +325,80 @@ export const PhotosView: React.FC<PhotosViewProps> = ({
           </div>
         )}
       </section>
+    </div>
+  );
+};
+
+const FACE_SEARCH_LABELS: Record<MonitoringPhoto['face_search_status'], string> = {
+  not_searched: 'Not searched (uploaded before face search was added)',
+  skipped: 'Not searched',
+  pending: 'Waiting to search…',
+  searching: 'Searching online…',
+  done: 'Search complete',
+  error: 'Search failed',
+  unavailable: 'Not available',
+  needs_authorization: 'Needs your monitoring profile',
+};
+
+/** Face-search status and matches for one vault photo. */
+const FaceSearchSummary: React.FC<{ photo: MonitoringPhoto }> = ({ photo }) => {
+  const status = photo.face_search_status ?? 'not_searched';
+  const matches = photo.face_matches ?? [];
+  const busy = status === 'pending' || status === 'searching';
+  return (
+    <div className="rounded-md border border-slate-100 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/50 p-2.5 space-y-1.5">
+      <div className="flex items-center gap-1.5 font-semibold text-slate-700 dark:text-slate-200">
+        <ScanFace className={`w-3.5 h-3.5 ${busy ? 'animate-pulse' : ''}`} />
+        <span>Face search: {FACE_SEARCH_LABELS[status] ?? status}</span>
+        {status === 'done' && (
+          <span
+            className={`ml-auto rounded px-1.5 py-0.5 text-[11px] ${
+              matches.length
+                ? 'bg-amber-100 text-amber-800 dark:bg-amber-900/40 dark:text-amber-200'
+                : 'bg-emerald-100 text-emerald-800 dark:bg-emerald-900/40 dark:text-emerald-200'
+            }`}
+          >
+            {matches.length ? `${matches.length} found` : 'None found'}
+          </span>
+        )}
+      </div>
+      {photo.face_search_message && (
+        <p className="text-slate-600 dark:text-slate-400 leading-relaxed">{photo.face_search_message}</p>
+      )}
+      {matches.length > 0 && (
+        <ul className="space-y-1">
+          {matches.map((m) => {
+            let host = m.source;
+            try {
+              host = host || new URL(m.page_url).hostname;
+            } catch {
+              /* keep the provider's source label */
+            }
+            return (
+              <li key={m.image_url} className="flex items-start gap-1.5">
+                <ExternalLink className="w-3 h-3 mt-0.5 shrink-0 text-slate-400" />
+                <a
+                  href={m.page_url}
+                  target="_blank"
+                  rel="noopener noreferrer nofollow"
+                  className="text-[#15395A] dark:text-sky-300 hover:underline break-all"
+                  title={m.title || m.page_url}
+                >
+                  {m.title || host}
+                </a>
+                <span className="ml-auto shrink-0 font-mono tabular-nums text-slate-500" title="Face similarity score, not an identity probability">
+                  {m.similarity.toFixed(2)}
+                </span>
+              </li>
+            );
+          })}
+        </ul>
+      )}
+      {matches.length > 0 && (
+        <p className="text-[11px] text-slate-500">
+          A face match can be a lookalike. Open each page to check it before treating it as a real exposure.
+        </p>
+      )}
     </div>
   );
 };

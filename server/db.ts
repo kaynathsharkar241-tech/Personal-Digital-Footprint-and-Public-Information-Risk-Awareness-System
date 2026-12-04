@@ -373,6 +373,26 @@ ensureColumn('cases', 'resolved_at', 'TEXT');
 ensureColumn('cases', 'resolution_summary', "TEXT NOT NULL DEFAULT ''");
 
 ensureColumn('identity_enrollments', 'ai_biometric_consent', 'INTEGER NOT NULL DEFAULT 0');
+
+// Face search of photo-vault uploads: status per photo, plus the public photos
+// in which the owner's face was found.
+ensureColumn('monitoring_photos', 'face_search_status', "TEXT NOT NULL DEFAULT 'not_searched'");
+ensureColumn('monitoring_photos', 'face_search_message', "TEXT NOT NULL DEFAULT ''");
+ensureColumn('monitoring_photos', 'face_searched_at', 'TEXT');
+db.exec(`
+  CREATE TABLE IF NOT EXISTS photo_face_matches (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    photo_id INTEGER NOT NULL REFERENCES monitoring_photos(id) ON DELETE CASCADE,
+    image_url TEXT NOT NULL,
+    page_url TEXT NOT NULL,
+    title TEXT NOT NULL DEFAULT '',
+    source TEXT NOT NULL DEFAULT '',
+    similarity REAL NOT NULL,
+    found_at TEXT NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS idx_photo_face_matches_photo ON photo_face_matches(photo_id, similarity DESC);
+`);
 ensureColumn('identity_enrollments', 'ai_biometric_consent_at', 'TEXT');
 
 ensureColumn('passkeys', 'transports', "TEXT NOT NULL DEFAULT '[]'");

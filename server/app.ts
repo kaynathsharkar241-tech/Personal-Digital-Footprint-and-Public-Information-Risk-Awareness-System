@@ -1,5 +1,6 @@
 import { validateEnrollmentSelfie } from './enrollmentValidation.ts';
 import { evaluateBiometricVerification } from './biometricDecision.ts';
+import { isFaceWebSearchConfigured, runFaceWebSearch } from './faceWebSearch.ts';
 import { compareEnrolledFace, compareEnrolledFaceSequence } from './faceMatcher.ts';
 import crypto from 'node:crypto';
 import { inspectFace, assessMovement } from './faceEngine.ts';
@@ -2014,11 +2015,27 @@ try {
   app.get('/api/photos', requireAuth, (req: AuthedRequest, res) => {
     const photos = db
       .prepare(
-        `SELECT id, label, status, match_result, match_reason, match_confidence, matched_at, created_at
+        `SELECT id, label, status, match_result, match_reason, match_confidence, matched_at, created_at,
+                face_search_status, face_search_message, face_searched_at
          FROM monitoring_photos WHERE user_id = ? ORDER BY id DESC`
       )
-      .all(req.userId!);
-    res.json({ photos });
+      .all(req.userId!) as Array<Record<string, unknown> & { id: number }>;
+    const matches = db
+      .prepare(
+        `SELECT photo_id, image_url, page_url, title, source, similarity, found_at
+         FROM photo_face_matches WHERE user_id = ? ORDER BY similarity DESC`
+      )
+      .all(req.userId!) as Array<{ photo_id: number } & Record<string, unknown>>;
+    const byPhoto = new Map<number, Array<Record<string, unknown>>>();
+    for (const { photo_id, ...match } of matches) {
+      const list = byPhoto.get(photo_id) ?? [];
+      list.push(match);
+      byPhoto.set(photo_id, list);
+    }
+    res.json({
+      photos: photos.map((p) => ({ ...p, face_matches: byPhoto.get(p.id) ?? [] })),
+      faceSearchConfigured: isFaceWebSearchConfigured(),
+    });
   });
 
   // Each upload starts a local face-matching process (and a Gemini call when
@@ -2122,12 +2139,32 @@ try {
           now
         );
 
+      // Face search runs only on new uploads that the local check verified as the
+      // account owner's own face, so the vault can never be used to look up
+      // someone else. It runs in the background; the upload returns at once.
+      const photoId = Number(info.lastInsertRowid);
+      let faceSearchStatus = 'skipped';
+      if (photoStatus === 'verified') {
+        faceSearchStatus = 'pending';
+        db.prepare(
+          "UPDATE monitoring_photos SET face_search_status = 'pending', face_search_message = ? WHERE id = ?"
+        ).run('Waiting to search for your face online.', photoId);
+        void runFaceWebSearch(req.userId!, photoId, buffer);
+      } else {
+        db.prepare('UPDATE monitoring_photos SET face_search_status = ?, face_search_message = ? WHERE id = ?').run(
+          'skipped',
+          'Face search runs only on photos verified as your own face.',
+          photoId
+        );
+      }
+
       res.status(201).json({
-        id: Number(info.lastInsertRowid),
+        id: photoId,
         matchResult,
         matchReason,
         matchConfidence,
         aiScreeningUsed: Boolean(enrolled?.ai_biometric_consent === 1),
+        faceSearchStatus,
       });
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Photo upload failed.' });

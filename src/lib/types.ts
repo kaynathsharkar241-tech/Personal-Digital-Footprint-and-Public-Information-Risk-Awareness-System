@@ -141,6 +141,27 @@ export interface MonitoringPhoto {
   match_confidence: number | null;
   matched_at: string | null;
   created_at: string;
+  face_search_status:
+    | 'not_searched'
+    | 'skipped'
+    | 'pending'
+    | 'searching'
+    | 'done'
+    | 'error'
+    | 'unavailable'
+    | 'needs_authorization';
+  face_search_message: string;
+  face_searched_at: string | null;
+  face_matches: PhotoFaceMatch[];
+}
+
+export interface PhotoFaceMatch {
+  image_url: string;
+  page_url: string;
+  title: string;
+  source: string;
+  similarity: number;
+  found_at: string;
 }
 
 export interface StudioImageItem {
