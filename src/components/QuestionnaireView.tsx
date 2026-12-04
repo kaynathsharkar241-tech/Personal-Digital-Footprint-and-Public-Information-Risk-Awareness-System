@@ -6,7 +6,6 @@ import { AWARENESS_GUIDES } from './awarenessGuides.ts';
 
 interface Question {
   id: number;
-  weight: number;
   text: string;
   options: Array<{ value: number; label: string }>;
 }
@@ -94,22 +93,31 @@ export const QuestionnaireView: React.FC<QuestionnaireViewProps> = ({ onScoreSav
       )}
 
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-        {/* Weighted Exposure Questionnaire */}
+        {/* Exposure self-assessment */}
         <section className="lg:col-span-7 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6">
           <div className="flex flex-wrap items-center justify-between gap-4 pb-4 border-b border-slate-100 dark:border-slate-800">
             <div>
               <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
-                Weighted Digital Exposure Questionnaire
+                How exposed are you online?
               </h2>
               <p className="text-xs text-slate-500 dark:text-slate-400">
-                Answers compute your 0–100 personal exposure index alongside discovered findings.
+                Seven quick questions about your habits. Lower scores are better.
               </p>
             </div>
             <div className="text-right">
-              <div className="text-[11px] uppercase tracking-wider text-slate-400">Current Score</div>
+              <div className="text-[11px] uppercase tracking-wider text-slate-400">Your score</div>
               <div className="font-mono text-2xl font-semibold tabular-nums text-[#15395A] dark:text-sky-400">
                 {score === null ? '—' : `${score}/100`}
               </div>
+              {score !== null && (
+                <div
+                  className={`text-xs font-medium ${
+                    score < 34 ? 'text-emerald-600 dark:text-emerald-400' : score < 67 ? 'text-amber-600 dark:text-amber-400' : 'text-red-600 dark:text-red-400'
+                  }`}
+                >
+                  {score < 34 ? 'Low exposure' : score < 67 ? 'Some exposure' : 'High exposure'}
+                </div>
+              )}
             </div>
           </div>
 
@@ -120,7 +128,7 @@ export const QuestionnaireView: React.FC<QuestionnaireViewProps> = ({ onScoreSav
                 className="rounded-lg border border-slate-200 dark:border-slate-800 p-4 space-y-3"
               >
                 <legend className="text-xs font-semibold text-slate-800 dark:text-slate-200 px-1">
-                  {questions.findIndex((item) => item.id === q.id) + 1}. {q.text} (Weight: {q.weight})
+                  {questions.findIndex((item) => item.id === q.id) + 1}. {q.text}
                 </legend>
                 <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 text-xs">
                   {q.options.map((opt) => (
@@ -139,7 +147,7 @@ export const QuestionnaireView: React.FC<QuestionnaireViewProps> = ({ onScoreSav
                         onChange={() => setAnswers((a) => ({ ...a, [q.id]: opt.value }))}
                         className="accent-[#15395A]"
                       />
-                      <span>{opt.label} ({opt.value})</span>
+                      <span>{opt.label}</span>
                     </label>
                   ))}
                 </div>
@@ -151,7 +159,7 @@ export const QuestionnaireView: React.FC<QuestionnaireViewProps> = ({ onScoreSav
               disabled={saving}
               className="px-5 py-2.5 rounded-lg bg-[#15395A] hover:bg-[#102d47] text-white text-xs font-medium disabled:opacity-50 cursor-pointer"
             >
-              {saving ? 'Calculating Score...' : 'Save Answers & Recalculate Score'}
+              {saving ? 'Saving…' : 'Save my answers'}
             </button>
           </form>
         </section>
@@ -161,10 +169,10 @@ export const QuestionnaireView: React.FC<QuestionnaireViewProps> = ({ onScoreSav
           <div className="flex items-center justify-between">
             <div>
               <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
-                Guided Manual Self-Check Links
+                Search for yourself
               </h2>
               <p className="text-xs text-slate-500 dark:text-slate-400">
-                Exact-phrase queries built from your saved Monitoring identifiers.
+                One-click searches for your name and usernames.
               </p>
             </div>
             <Search className="w-4 h-4 text-slate-400" />
@@ -172,7 +180,7 @@ export const QuestionnaireView: React.FC<QuestionnaireViewProps> = ({ onScoreSav
 
           {links.length === 0 ? (
             <p className="text-xs text-slate-500">
-              Add your full name, handle, or extra terms under Monitoring &amp; Scans to generate exact-match self-check queries.
+              Add your name and usernames under Monitoring &amp; Scans and your search links will appear here.
             </p>
           ) : (
             <div className="divide-y divide-slate-100 dark:divide-slate-800">

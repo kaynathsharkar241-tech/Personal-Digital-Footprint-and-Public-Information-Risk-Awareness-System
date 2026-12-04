@@ -3,6 +3,7 @@ import { Camera, CheckCircle2, KeyRound, Mail, ShieldAlert, ShieldCheck } from '
 import { apiRequest, fetchProtectedBlobUrl, fileToDataUrl, registerBrowserPasskey } from '../lib/api.ts';
 import type { UserState } from '../lib/types.ts';
 import { ProtectedImage } from './ProtectedImage.tsx';
+import { usePasswordConfirm } from './PasswordConfirmDialog.tsx';
 import { deleteNativeBiometricEnrollment, enrollNativeBiometric, isNativeBiometricPlatform, verifyNativeBiometricSequence } from '../lib/nativeBiometric.ts';
 
 interface IdentityViewProps {
@@ -17,6 +18,7 @@ export const IdentityView: React.FC<IdentityViewProps> = ({
   onUserUpdated,
 }) => {
   const [tokenInput, setTokenInput] = useState('');
+  const { confirm: confirmPassword, dialog: passwordDialog } = usePasswordConfirm();
 
   const [pinInput, setPinInput] = useState('');
   const [passkeyLabel, setPasskeyLabel] = useState('My Device Passkey');
@@ -173,8 +175,8 @@ export const IdentityView: React.FC<IdentityViewProps> = ({
       pendingStream = await navigator.mediaDevices.getUserMedia({
         video: {
           facingMode: 'user',
-          width: { ideal: 640 },
-          height: { ideal: 480 },
+          width: { ideal: 1280 },
+          height: { ideal: 720 },
         },
         audio: false,
       });
@@ -323,10 +325,12 @@ export const IdentityView: React.FC<IdentityViewProps> = ({
     e.preventDefault();
     setError(null);
     setStatusMsg(null);
+    const currentPassword = await confirmPassword('Save fallback PIN');
+    if (!currentPassword) return;
     try {
       const res = await apiRequest<{ ok: boolean; user: UserState }>('/api/auth/pin', {
         method: 'POST',
-        body: JSON.stringify({ pin: pinInput }),
+        body: JSON.stringify({ pin: pinInput, currentPassword }),
       });
       onUserUpdated(res.user);
       setPinInput('');
@@ -339,8 +343,10 @@ export const IdentityView: React.FC<IdentityViewProps> = ({
   const handleAddPasskey = async () => {
     setError(null);
     setStatusMsg(null);
+    const currentPassword = await confirmPassword('Add passkey');
+    if (!currentPassword) return;
     try {
-      await registerBrowserPasskey(user.email, user.name, passkeyLabel);
+      await registerBrowserPasskey(passkeyLabel, currentPassword);
       setStatusMsg('WebAuthn passkey registered for passwordless sign-in.');
       loadVerificationStatus();
     } catch (err) {
@@ -369,6 +375,7 @@ export const IdentityView: React.FC<IdentityViewProps> = ({
 
   return (
     <div className="space-y-6">
+      {passwordDialog}
       {error && (
         <div className="rounded-lg border border-red-200 dark:border-red-900 bg-red-50 dark:bg-red-950/40 px-4 py-3 text-sm text-red-800 dark:text-red-200">
           {error}

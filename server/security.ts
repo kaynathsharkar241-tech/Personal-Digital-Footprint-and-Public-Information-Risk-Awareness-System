@@ -31,7 +31,7 @@ export function securityHeadersMiddleware(isProd: boolean) {
       "font-src 'self' https://fonts.gstatic.com data:",
       "img-src 'self' data: blob:",
       "connect-src 'self' https://fonts.googleapis.com https://fonts.gstatic.com",
-      "frame-ancestors 'self' https://aistudio.google.com https://*.google.com https://*.googleusercontent.com",
+      "frame-ancestors 'self'",
       "object-src 'none'",
       "base-uri 'self'",
       "form-action 'self'",

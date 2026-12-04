@@ -192,7 +192,7 @@ describe('Standards-Compliant WebAuthn Passkey Verification Tests', () => {
       const rpOpts = await apiFetch(baseUrl, '/api/auth/passkey/register/options', {
         method: 'POST',
         token: sessionToken,
-        body: {},
+        body: { currentPassword: 'StrongPassword#2026!' },
       });
       assert.equal(rpOpts.status, 200);
       assert.equal(rpOpts.data.options.rp.id, parsedAppUrl.hostname);
@@ -235,7 +235,7 @@ describe('Standards-Compliant WebAuthn Passkey Verification Tests', () => {
       const regOpts = await apiFetch(baseUrl, '/api/auth/passkey/register/options', {
         method: 'POST',
         token: sessionToken,
-        body: {},
+        body: { currentPassword: 'StrongPassword#2026!' },
       });
       assert.equal(regOpts.status, 200);
       assert.equal(regOpts.data.options.rp.id, expectedRpId);
@@ -258,7 +258,7 @@ describe('Standards-Compliant WebAuthn Passkey Verification Tests', () => {
     const regOpts2 = await apiFetch(baseUrl, '/api/auth/passkey/register/options', {
       method: 'POST',
       token: sessionToken,
-      body: {},
+      body: { currentPassword: 'StrongPassword#2026!' },
     });
     assert.equal(regOpts2.status, 200);
     const regChallenge2 = regOpts2.data.options.challenge as string;

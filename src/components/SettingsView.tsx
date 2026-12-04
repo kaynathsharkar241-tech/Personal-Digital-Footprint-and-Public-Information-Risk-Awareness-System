@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { KeyRound, RefreshCw, ShieldAlert, Trash2 } from 'lucide-react';
 import { apiRequest } from '../lib/api.ts';
 import type { UserState } from '../lib/types.ts';
+import { usePasswordConfirm } from './PasswordConfirmDialog.tsx';
 
 interface PasskeyRow {
   id: number;
@@ -33,6 +34,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   );
   const [msg, setMsg] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const { confirm: confirmPassword, dialog: passwordDialog } = usePasswordConfirm();
 
   const loadPasskeys = async () => {
     try {
@@ -87,13 +89,18 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     setError(null);
     setMsg(null);
     try {
-      await apiRequest('/api/settings/password', {
+      const res = await apiRequest<{ ok: boolean; otherSessionsRevoked?: number }>('/api/settings/password', {
         method: 'POST',
         body: JSON.stringify({ oldPassword, newPassword }),
       });
       setOldPassword('');
       setNewPassword('');
-      setMsg('Password updated.');
+      const revoked = res.otherSessionsRevoked ?? 0;
+      setMsg(
+        revoked > 0
+          ? `Password updated. Signed out ${revoked} other session${revoked === 1 ? '' : 's'}.`
+          : 'Password updated.'
+      );
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Password change failed.');
     }
@@ -101,9 +108,12 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
   const handleDeletePasskey = async (id: number) => {
     setError(null);
+    const currentPassword = await confirmPassword('Remove passkey');
+    if (!currentPassword) return;
     try {
       const res = await apiRequest<{ ok: boolean; user: UserState }>(`/api/auth/passkeys/${id}`, {
         method: 'DELETE',
+        body: JSON.stringify({ currentPassword }),
       });
       onUserUpdated(res.user);
       setPasskeys((prev) => prev.filter((p) => p.id !== id));
@@ -115,10 +125,12 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const handleRegenerateCodes = async () => {
     setError(null);
     setMsg(null);
+    const currentPassword = await confirmPassword('Regenerate recovery codes');
+    if (!currentPassword) return;
     try {
       const res = await apiRequest<{ recoveryCodes: string[]; user: UserState }>(
         '/api/auth/recovery-codes/regenerate',
-        { method: 'POST' }
+        { method: 'POST', body: JSON.stringify({ currentPassword }) }
       );
       setNewCodes(res.recoveryCodes);
       onUserUpdated(res.user);
@@ -159,9 +171,12 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const handleUnlinkGoogle = async () => {
     setError(null);
     setMsg(null);
+    const currentPassword = await confirmPassword('Unlink Google account');
+    if (!currentPassword) return;
     try {
       const res = await apiRequest<{ ok: boolean; user: UserState }>('/api/auth/google/link', {
         method: 'DELETE',
+        body: JSON.stringify({ currentPassword }),
       });
       onUserUpdated(res.user);
       setMsg('Google account link removed.');
@@ -172,6 +187,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
   return (
     <div className="space-y-6">
+      {passwordDialog}
       {error && (
         <div className="rounded-lg border border-red-200 dark:border-red-900 bg-red-50 dark:bg-red-950/30 px-4 py-3 text-sm text-red-800 dark:text-red-200">
           {error}

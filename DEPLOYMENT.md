@@ -80,7 +80,8 @@ The following free OSINT providers require **no API key**:
 | `BRAVE_API_KEY` | Paid-tier Web Search | Provider explicitly reported as unavailable/skipped — never treated as clean. |
 | `HIBP_API_KEY` | Paid HIBP v3 Email API | Provider explicitly reported as unavailable/skipped — never treated as clean. |
 | `GOOGLE_API_KEY` + `GOOGLE_CSE_ID` (or `TAVILY_API_KEY`) | Needed for social search | Powers the Facebook / Instagram / TikTok / LinkedIn search. It only finds publicly indexed pages (the app never logs in to or scrapes those sites). Create the Google Programmable Search Engine with **Search the entire web** on. Uses up to 8 queries per scan. |
-| `RESEND_API_KEY`, `MAIL_FROM` | Resend email delivery | **Needed for email verification.** If unset, `/api/auth/verify-email/resend` returns 503 and live scans stay blocked until the email is verified (a verified Google sign-in also satisfies this). |
+| `GOOGLE_VISION_API_KEY` | Optional selfie search | Lets a verified user search the web for copies of their enrollment selfie (Identity Manager → *Search the web for your selfie*) with Google Cloud Vision web detection. Enable the **Cloud Vision API** for the key; falls back to `GOOGLE_API_KEY`. The selfie is sent to Google only after a per-search consent tick. 3 searches per user per day; the first 1,000 Vision requests a month are free. |
+| `RESEND_API_KEY`, `MAIL_FROM` | Resend email delivery | **Needed for email verification.** When set, sign-up is two-step: the account is created only after the six-digit code emailed to the address is confirmed, and an address that already has an account receives a notice instead, so the sign-up form never reveals which emails are registered. If unset, accounts are created immediately (local/demo use), sign-up reports already-registered emails, `/api/auth/verify-email/resend` returns 503, and live scans stay blocked until the email is verified (a verified Google sign-in also satisfies this). |
 | `AUTO_AI_ASSESS` | Optional; disabled by default | Automatic assessment is enabled only when this is explicitly `true` AND `GEMINI_API_KEY` is a non-empty, non-placeholder key. At most 5 new findings per scan are assessed. |
 | `DISABLE_SCHEDULER`, `PRIVACY_DB_PATH`, `PRIVACY_INSTANCE_DIR` | Optional | Disable background scans / relocate the database and instance folder. |
 | `DISABLE_HMR` | Optional; development only | Set `true` to disable Vite HMR and file watching in the development server. |
@@ -162,6 +163,13 @@ For deployment behind exactly one trusted reverse proxy,
 set `TRUST_PROXY_HOPS=1`, provided the application cannot
 be accessed directly and the proxy correctly manages
 forwarded headers.
+
+**Render:** set `TRUST_PROXY_HOPS=1`. Render terminates HTTPS at one
+proxy in front of the service and the container port is not reachable
+directly. With the default `0`, every visitor appears to come from the
+proxy's address, so all users share one set of per-IP rate limits
+(for example, 30 sign-in requests per 15 minutes for everyone combined)
+and one person's failed attempts can lock others out.
 
 Set `PUBLIC_BASE_URL` to the application's canonical HTTPS
 URL for OAuth and WebAuthn integrations.

@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Camera, CheckCircle2, KeyRound, Lock, Shield, Upload, UserCheck } from 'lucide-react';
-import { apiRequest, authenticateWithPasskey, fileToDataUrl, setSessionToken } from '../lib/api.ts';
+import { apiRequest, authenticateWithPasskey, setSessionToken } from '../lib/api.ts';
+import { captureVideoFrame, photoFileToJpeg } from '../lib/image.ts';
 import type { UserState } from '../lib/types.ts';
 import { deleteNativeBiometricEnrollment, enrollNativeBiometric, inspectNativeEnrollmentImage, isNativeBiometricPlatform } from '../lib/nativeBiometric.ts';
 
@@ -24,6 +25,10 @@ export const AuthView: React.FC<AuthViewProps> = ({ onAuthenticated }) => {
   const [consent, setConsent] = useState(false);
   const [aiConsent, setAiConsent] = useState(false);
   const [selfieDataUrl, setSelfieDataUrl] = useState('');
+  // Set when sign-up is waiting for the code emailed to this address.
+  const [pendingEmail, setPendingEmail] = useState<string | null>(null);
+  const [pendingMessage, setPendingMessage] = useState('');
+  const [signupCode, setSignupCode] = useState('');
 
   // Camera state
   const videoRef = useRef<HTMLVideoElement | null>(null);
@@ -77,45 +82,54 @@ export const AuthView: React.FC<AuthViewProps> = ({ onAuthenticated }) => {
     }
     try {
       const stream = await navigator.mediaDevices.getUserMedia({
-        video: { facingMode: 'user', width: { ideal: 640 }, height: { ideal: 480 } },
+        // A higher resolution keeps the face large enough for the face check.
+        video: { facingMode: 'user', width: { ideal: 1280 }, height: { ideal: 720 } },
         audio: false,
       });
+      streamRef.current?.getTracks().forEach((t) => t.stop());
       streamRef.current = stream;
-      if (videoRef.current) {
-        videoRef.current.srcObject = stream;
-      }
+      // The <video> element only exists once cameraActive is true; the effect
+      // below attaches the stream after it renders.
       setCameraActive(true);
-      setCameraStatus('Camera active. Position your face in the frame and capture.');
+      setCameraStatus('Camera on. Look straight at it, fill most of the frame with your face, then capture.');
     } catch {
       setCameraStatus('Camera access denied or unavailable. You can upload a JPEG/PNG selfie instead.');
     }
   };
 
+  useEffect(() => {
+    const video = videoRef.current;
+    if (!cameraActive || !video || !streamRef.current) return;
+    video.srcObject = streamRef.current;
+    video.play().catch(() => {
+      setCameraStatus('Press Capture Selfie once the picture appears.');
+    });
+  }, [cameraActive]);
+
   const captureSelfie = () => {
     const video = videoRef.current;
-    if (!video || !video.videoWidth) return;
-    const canvas = document.createElement('canvas');
-    canvas.width = video.videoWidth;
-    canvas.height = video.videoHeight;
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return;
-    ctx.drawImage(video, 0, 0);
-    const dataUrl = canvas.toDataURL('image/jpeg', 0.9);
+    const dataUrl = video ? captureVideoFrame(video) : null;
+    if (!dataUrl) {
+      setCameraStatus('The camera is still starting. Wait for the picture to appear, then try again.');
+      return;
+    }
     setSelfieDataUrl(dataUrl);
     stopCamera();
-    setCameraStatus('Enrollment selfie captured.');
+    setCameraStatus('Selfie captured.');
   };
 
   const handleUploadSelfie = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
+    e.target.value = '';
     if (!file) return;
+    setError(null);
     try {
-      const url = await fileToDataUrl(file);
+      const url = await photoFileToJpeg(file);
       setSelfieDataUrl(url);
       stopCamera();
-      setCameraStatus(`Selected ${file.name} as enrollment selfie.`);
+      setCameraStatus(`Using ${file.name} as your selfie.`);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Could not read image.');
+      setError(err instanceof Error ? err.message : 'Could not read that photo.');
     }
   };
 
@@ -178,6 +192,30 @@ export const AuthView: React.FC<AuthViewProps> = ({ onAuthenticated }) => {
     }
   };
 
+  const handleConfirmSignup = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!pendingEmail) return;
+    setError(null);
+    if (!/^\d{6}$/.test(signupCode.trim())) {
+      setError('Enter the six-digit code from your email.');
+      return;
+    }
+    setLoading(true);
+    try {
+      const res = await apiRequest<{ token: string; user: UserState; recoveryCodes: string[] }>(
+        '/api/auth/register/confirm',
+        { method: 'POST', body: JSON.stringify({ email: pendingEmail, code: signupCode.trim() }) }
+      );
+      setSessionToken(res.token);
+      setPendingEmail(null);
+      onAuthenticated(res.user, res.recoveryCodes, null);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not confirm the code.');
+    } finally {
+      setLoading(false);
+    }
+  };
+
   const handleRegister = async (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
@@ -216,12 +254,10 @@ export const AuthView: React.FC<AuthViewProps> = ({ onAuthenticated }) => {
         nativeTemplateCreated = true;
       }
 
-      const res = await apiRequest<{
-        token: string;
-        user: UserState;
-        recoveryCodes: string[];
-        previewVerificationToken: string | null;
-      }>('/api/auth/register', {
+      const res = await apiRequest<
+        | { pending: true; email: string; message: string }
+        | { pending?: undefined; token: string; user: UserState; recoveryCodes: string[]; previewVerificationToken?: string | null }
+      >('/api/auth/register', {
         method: 'POST',
         body: JSON.stringify({
           fullName,
@@ -232,8 +268,16 @@ export const AuthView: React.FC<AuthViewProps> = ({ onAuthenticated }) => {
           selfieDataUrl,
         }),
       });
+      if (res.pending) {
+        // The account is created once the emailed code is confirmed.
+        stopCamera();
+        setPendingEmail(res.email);
+        setPendingMessage(res.message);
+        setSignupCode('');
+        return;
+      }
       setSessionToken(res.token);
-      onAuthenticated(res.user, res.recoveryCodes, res.previewVerificationToken);
+      onAuthenticated(res.user, res.recoveryCodes, res.previewVerificationToken ?? null);
     } catch (err) {
       if (nativeTemplateCreated) {
         try {
@@ -295,7 +339,7 @@ export const AuthView: React.FC<AuthViewProps> = ({ onAuthenticated }) => {
             <div className="flex items-start gap-3">
               <Lock className="w-4 h-4 mt-1 text-[#15395A] dark:text-sky-400 shrink-0" />
               <div>
-                <h2 className="text-sm font-semibold">Real OSINT intelligence &amp; transparent coverage</h2>
+                <h2 className="text-sm font-semibold">Real results from public sources, nothing made up</h2>
                 <p className="text-sm text-slate-600 dark:text-slate-400">
                   Every scan uses real public information after your authorization. If a search is incomplete, missing results are never treated as proof that no exposure exists.
                 </p>
@@ -311,6 +355,7 @@ export const AuthView: React.FC<AuthViewProps> = ({ onAuthenticated }) => {
               onClick={() => {
                 setMode('login');
                 setError(null);
+                setPendingEmail(null);
                 stopCamera();
               }}
               className={`px-4 py-1.5 text-sm font-medium rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
@@ -439,6 +484,50 @@ export const AuthView: React.FC<AuthViewProps> = ({ onAuthenticated }) => {
                 </div>
               )}
             </form>
+          ) : pendingEmail ? (
+            <form onSubmit={handleConfirmSignup} className="space-y-4">
+              <div className="rounded-lg border border-sky-200 bg-sky-50 dark:border-sky-900 dark:bg-sky-950/40 p-4 text-sm">
+                <p className="font-medium">Check your email</p>
+                <p className="mt-1 text-slate-600 dark:text-slate-300">{pendingMessage}</p>
+                <p className="mt-2 text-xs text-slate-500">Sent to {pendingEmail}. The code expires in 15 minutes.</p>
+              </div>
+              <div>
+                <label htmlFor="signup-code" className="block text-sm font-medium mb-1">
+                  Six-digit code
+                </label>
+                <input
+                  id="signup-code"
+                  type="text"
+                  inputMode="numeric"
+                  autoComplete="one-time-code"
+                  maxLength={6}
+                  required
+                  value={signupCode}
+                  onChange={(e) => setSignupCode(e.target.value.replace(/\D/g, ''))}
+                  placeholder="123456"
+                  className="w-40 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3.5 py-2 text-lg tracking-[0.4em] focus:outline-none focus:ring-2 focus:ring-[#15395A]"
+                />
+              </div>
+              <div className="flex flex-wrap items-center gap-3">
+                <button
+                  type="submit"
+                  disabled={loading}
+                  className="px-6 py-2.5 rounded-lg bg-[#15395A] hover:bg-[#102d47] text-white text-sm font-medium transition-colors disabled:opacity-50 cursor-pointer"
+                >
+                  {loading ? 'Confirming...' : 'Confirm & Create Account'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setPendingEmail(null);
+                    setError(null);
+                  }}
+                  className="text-sm text-slate-600 dark:text-slate-300 underline cursor-pointer"
+                >
+                  Back to sign-up (to get a new code)
+                </button>
+              </div>
+            </form>
           ) : (
             <form onSubmit={handleRegister} className="space-y-4">
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
@@ -536,7 +625,7 @@ export const AuthView: React.FC<AuthViewProps> = ({ onAuthenticated }) => {
                       Upload Photo
                       <input
                         type="file"
-                        accept="image/jpeg,image/png,image/webp"
+                        accept="image/jpeg,image/png,image/webp,image/heic,image/heif"
                         onChange={handleUploadSelfie}
                         className="sr-only"
                       />

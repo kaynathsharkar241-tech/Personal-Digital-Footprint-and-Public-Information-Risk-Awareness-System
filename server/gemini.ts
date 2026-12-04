@@ -3,16 +3,9 @@ import { GoogleGenAI, Type } from '@google/genai';
 function getAiClient(): GoogleGenAI {
   const apiKey = process.env.GEMINI_API_KEY?.trim();
   if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
-    throw new GeminiConfigError('GEMINI_API_KEY is not configured in Settings > Secrets.');
+    throw new GeminiConfigError('GEMINI_API_KEY is not configured in the server environment.');
   }
-  return new GoogleGenAI({
-    apiKey,
-    httpOptions: {
-      headers: {
-        'User-Agent': 'aistudio-build',
-      },
-    },
-  });
+  return new GoogleGenAI({ apiKey });
 }
 
 export class GeminiConfigError extends Error {
@@ -31,13 +24,13 @@ export function extractGeminiError(err: unknown): { status: number; message: str
   if (msg.includes('403') || msg.includes('PERMISSION_DENIED') || msg.includes('API_KEY_INVALID')) {
     return {
       status: 403,
-      message: 'API key permission denied or invalid. Check or select your billing-enabled API key in Settings > Secrets.',
+      message: 'API key permission denied or invalid. Check the GEMINI_API_KEY configured in the server environment.',
     };
   }
   if (msg.includes('429') || msg.includes('RESOURCE_EXHAUSTED') || msg.toLowerCase().includes('quota')) {
     return {
       status: 429,
-      message: 'Quota exceeded or paid API tier required for this model. Select a billing-enabled key in Settings > Secrets.',
+      message: 'Quota exceeded or paid API tier required for this model. Use a billing-enabled GEMINI_API_KEY in the server environment.',
     };
   }
   if (msg.includes('404') || msg.includes('NOT_FOUND')) {
@@ -46,7 +39,9 @@ export function extractGeminiError(err: unknown): { status: number; message: str
       message: 'Requested Gemini model was not found or is unavailable for the current API key.',
     };
   }
-  return { status: 502, message: `Gemini API request failed: ${msg.slice(0, 220)}` };
+  // Unrecognised failures: keep Google's raw error text in the server log only.
+  console.error('[gemini] Request failed:', msg.slice(0, 500));
+  return { status: 502, message: 'The AI assistant could not complete this request. Please try again later.' };
 }
 
 export interface FindingInput {
@@ -120,7 +115,7 @@ export async function assessSingleFinding(finding: FindingInput) {
 }
 
 export async function generateExposureOverview(params: {
-  exposureScore: number;
+  exposureScore: number | null;
   findings: FindingInput[];
   categoriesCount: Record<string, number>;
 }) {
@@ -134,13 +129,14 @@ export async function generateExposureOverview(params: {
   const response = await ai.models.generateContent({
     model: 'gemini-4-hydrogen',
     contents: JSON.stringify({
+      questionnaireCompleted: params.exposureScore !== null,
       questionnaireExposureScore: params.exposureScore,
       categoryDistribution: params.categoriesCount,
       sampleFindings: compactFindings,
     }),
     config: {
       systemInstruction:
-        'Summarize a user digital footprint exposure profile in plain language. Frame everything as advisory guidance rather than a final verdict. Mention combined inference risk when multiple traces appear across categories.',
+        'Summarize a user digital footprint exposure profile in plain language. Frame everything as advisory guidance rather than a final verdict. Mention combined inference risk when multiple traces appear across categories. If questionnaireCompleted is false, say the self-assessment has not been completed and do not infer a low or high questionnaire score.',
       responseMimeType: 'application/json',
       responseSchema: {
         type: Type.OBJECT,

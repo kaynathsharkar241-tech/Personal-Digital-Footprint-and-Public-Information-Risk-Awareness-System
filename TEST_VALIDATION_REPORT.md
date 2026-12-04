@@ -2,7 +2,7 @@
 
 ## Provenance and tested version
 
-Base: `PrivacyMonitor-V2-Development-Integrated.zip` (98 entries), combined with the nine-file `Aprivacy-monitor-fixes claude.zip` patch. Original Claude evidence reviewed separately from reproduction. This is a **new integration candidate**, not a mirror of the user's current Mac folder.
+Base: `PrivacyMonitor-V2-Development-Integrated.zip` (98 entries), combined with the nine-file `Aprivacy-monitor-fixes.zip` patch. Original patch evidence reviewed separately from reproduction. This is a **new integration candidate**, not a mirror of the user's current Mac folder.
 
 ## Actual checks performed in the current execution environment
 
@@ -21,21 +21,21 @@ Base: `PrivacyMonitor-V2-Development-Integrated.zip` (98 entries), combined with
 
 The source tests use isolated fixtures. No synthetic OSINT findings were inserted into a live application.
 
-**Do not sum historical Mac pass counts, Claude's reports, and reproduced tests as unique cases.** Your earlier full Mac suite and production build passed on a previous version; those results do not certify this new patch.
+**Do not sum historical Mac pass counts, earlier patch reports, and reproduced tests as unique cases.** Your earlier full Mac suite and production build passed on a previous version; those results do not certify this new patch.
 
-## Claude fixes integrated
+## Security fixes integrated
 
 - Registration recovery codes strengthened from 32-bit to 80-bit CSPRNG values, with matching UI placeholder.
 - Evidence download filenames sanitized against control characters, path separators and quoted-header injection, preserving an RFC 5987 UTF-8 filename.
 - Corrupted CasesView evidence upload/download handler restored.
 - Node 22.18+ runtime requirement documented and lockfile metadata aligned.
 - `.env.example` email configuration updated to match the Resend implementation.
-- Automatic advisory Gemini assessment function included in the scheduler but **disabled by default**; enabled only by explicit `AUTO_AI_ASSESS=true` plus a configured key. The original Claude patch defaulted to on, which is inappropriate without privacy review and per-account consent. **Leave it disabled unless appropriate per-user consent controls are implemented.**
-- Corrected misleading photo status language inherited from the Claude patch; it must not imply a research-calibrated threshold or a human approval decision when local SFace has not run.
+- Automatic advisory Gemini assessment function included in the scheduler but **disabled by default**; enabled only by explicit `AUTO_AI_ASSESS=true` plus a configured key. The original patch defaulted to on, which is inappropriate without privacy review and per-account consent. **Leave it disabled unless appropriate per-user consent controls are implemented.**
+- Corrected misleading photo status language inherited from the earlier patch; it must not imply a research-calibrated threshold or a human approval decision when local SFace has not run.
 
 ## Additional reproducible tests
 
-- `tests/claude_security_fixes.test.ts` — 13 tests for 80-bit recovery codes, filename header safety, automatic AI-off policy, AES-GCM encryption and tamper detection, scrypt password verification, and random token hashing. Cryptographic checks use a temporary `PRIVACY_INSTANCE_DIR` and do not touch the real user database or keys.
+- `tests/security_fixes.test.ts` — 13 tests for 80-bit recovery codes, filename header safety, automatic AI-off policy, AES-GCM encryption and tamper detection, scrypt password verification, and random token hashing. Cryptographic checks use a temporary `PRIVACY_INSTANCE_DIR` and do not touch the real user database or keys.
 - `tests/package_security_unit.test.ts` — 5 tests for excluded private paths, safe release composition, symlink avoidance, byte-determinism, and refusing unexpected keys.
 - `scripts/biometric-smoke.py` — real model comparisons with a consented photo or the optional public-domain NASA astronaut sample from scikit-image. **This is only a smoke test, not an identity accuracy or liveness certification.** The optional public-domain portrait samples are not bundled in the ZIP; they are provided by scikit-image and Matplotlib at test time. One negative comparison is not a false-accept-rate measurement.
 - `scripts/run-all-local-validation.sh` — one-command Mac validation runner that writes each test log and results.tsv, plus optional consented-photo smoke check. It is safe to run in an isolated clone, not against a production database.

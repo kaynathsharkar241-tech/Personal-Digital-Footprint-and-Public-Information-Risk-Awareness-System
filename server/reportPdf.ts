@@ -1,4 +1,5 @@
 import { formatFindingPriority, formatFindingRisk } from '../src/utils/findingPresentation.ts';
+import { EmbeddedFontUsage, loadBundledFont } from './pdfFont.ts';
 /**
  * Pure TypeScript PDF 1.4 Report Generator (zero external native binaries or paid services).
  * Produces compliant multi-page PDF documents with standard Helvetica / Courier Type1 fonts.
@@ -54,20 +55,65 @@ const TOP_Y = 744;
 const BOTTOM_Y = 54;
 const CONTENT_WIDTH = PAGE_WIDTH - MARGIN_X * 2;
 
+// The standard PDF fonts use WinAnsiEncoding (Windows-1252), which covers
+// Latin-1 (é, ñ, ü, ß, ø…) plus these characters in bytes 0x80-0x9F.
+const WINANSI_EXTRA: Record<string, number> = {
+  '€': 0x80, '‚': 0x82, 'ƒ': 0x83, '„': 0x84, '…': 0x85,
+  '†': 0x86, '‡': 0x87, 'ˆ': 0x88, '‰': 0x89, 'Š': 0x8a,
+  '‹': 0x8b, 'Œ': 0x8c, 'Ž': 0x8e, '‘': 0x91, '’': 0x92,
+  '“': 0x93, '”': 0x94, '•': 0x95, '–': 0x96, '—': 0x97,
+  '˜': 0x98, '™': 0x99, 'š': 0x9a, '›': 0x9b, 'œ': 0x9c,
+  'ž': 0x9e, 'Ÿ': 0x9f,
+};
+
+// Latin letters with no WinAnsi form and no decomposition.
+const LATIN_FALLBACK: Record<string, string> = {
+  'ł': 'l', 'Ł': 'L', 'đ': 'd', 'Đ': 'D', 'ı': 'i', 'ħ': 'h', 'Ħ': 'H', 'ŧ': 't', 'Ŧ': 'T',
+  'ŀ': 'l', 'Ŀ': 'L', 'ĸ': 'k', 'ŉ': "'n", 'ſ': 's', '→': '->', '←': '<-',
+  '−': '-', ' ': ' ', ' ': ' ', ' ': ' ',
+};
+
+function isWinAnsi(ch: string): boolean {
+  const code = ch.codePointAt(0)!;
+  return (code >= 0x20 && code <= 0x7e) || (code >= 0xa1 && code <= 0xff) || ch in WINANSI_EXTRA;
+}
+
+/**
+ * Normalizes text to characters the PDF fonts can draw. Characters outside
+ * Windows-1252 are transliterated where possible (ő -> o, ł -> l) and
+ * replaced with '?' only when no Latin form exists (e.g. CJK, Cyrillic).
+ */
 export function sanitizePdfText(input: unknown): string {
-  return String(input ?? '')
+  const text = String(input ?? '')
     .replace(/\r?\n/g, ' ')
     .replace(/\t/g, '  ')
-    .replace(/[\u2018\u2019]/g, "'")
-    .replace(/[\u201C\u201D]/g, '"')
-    .replace(/[\u2013\u2014]/g, '-')
-    .replace(/\u2022/g, '*')
-    .replace(/\u2192/g, '->')
-    .replace(/[^\x20-\x7E]/g, '?');
+    .normalize('NFC');
+  let out = '';
+  for (const ch of text) {
+    if (isWinAnsi(ch)) {
+      out += ch;
+    } else if (ch in LATIN_FALLBACK) {
+      out += LATIN_FALLBACK[ch];
+    } else {
+      const base = ch.normalize('NFKD').replace(/[̀-ͯ]/g, '');
+      out += base && [...base].every(isWinAnsi) ? base : '?';
+    }
+  }
+  return out;
+}
+
+/** Maps sanitized text to WinAnsi byte values, as a latin1 string. */
+function toWinAnsiBytes(text: string): string {
+  let out = '';
+  for (const ch of text) {
+    const extra = WINANSI_EXTRA[ch];
+    out += extra !== undefined ? String.fromCharCode(extra) : ch;
+  }
+  return out;
 }
 
 function escapePdfString(text: string): string {
-  return sanitizePdfText(text)
+  return toWinAnsiBytes(sanitizePdfText(text))
     .replace(/\\/g, '\\\\')
     .replace(/\(/g, '\\(')
     .replace(/\)/g, '\\)');
@@ -105,15 +151,98 @@ function wrapText(text: string, maxChars: number): string[] {
 
 type FontAlias = 'F1' | 'F2' | 'F3';
 
+/**
+ * True when some text cannot be drawn by the standard WinAnsi fonts, so the
+ * bundled Noto Sans font has to be embedded (Greek, Cyrillic, Ł, ő, ...).
+ */
+export function needsEmbeddedFont(value: unknown): boolean {
+  for (const ch of JSON.stringify(value ?? '')) {
+    const code = ch.codePointAt(0)!;
+    if (code < 0x20) continue;
+    if (!isWinAnsi(ch)) return true;
+  }
+  return false;
+}
+
+/** Normalizes text for the embedded font, transliterating what it lacks. */
+function prepareEmbeddedText(input: unknown, font: EmbeddedFontUsage): string {
+  const text = String(input ?? '').replace(/\r?\n/g, ' ').replace(/\t/g, '  ').normalize('NFC');
+  let out = '';
+  for (const ch of text) {
+    if (font.hasGlyph(ch.codePointAt(0)!)) {
+      out += ch;
+    } else if (ch in LATIN_FALLBACK) {
+      out += LATIN_FALLBACK[ch];
+    } else {
+      const base = ch.normalize('NFKD').replace(/[\u0300-\u036f]/g, '');
+      out += base && [...base].every((c) => font.hasGlyph(c.codePointAt(0)!)) ? base : '?';
+    }
+  }
+  return out;
+}
+
 class PdfCanvasBuilder {
   private pages: string[][] = [[]];
   private y = TOP_Y;
   private readonly docTitle: string;
   private readonly generatedAt: string;
+  // Set when the document embeds Noto Sans; F3 (monospace) shares the regular face.
+  private readonly embedded: Record<FontAlias, EmbeddedFontUsage> | null;
 
-  constructor(docTitle: string, generatedAt: string) {
-    this.docTitle = sanitizePdfText(docTitle);
-    this.generatedAt = sanitizePdfText(generatedAt);
+  constructor(docTitle: string, generatedAt: string, embedFont = false) {
+    this.docTitle = docTitle;
+    this.generatedAt = generatedAt;
+    if (embedFont) {
+      const regular = new EmbeddedFontUsage(loadBundledFont('Regular'));
+      this.embedded = { F1: regular, F2: new EmbeddedFontUsage(loadBundledFont('Bold')), F3: regular };
+    } else {
+      this.embedded = null;
+    }
+  }
+
+  /** The string operand for a Tj operator, in the document's font encoding. */
+  private str(text: string, font: FontAlias): string {
+    if (!this.embedded) return `(${escapePdfString(text)})`;
+    const usage = this.embedded[font];
+    return usage.encode(prepareEmbeddedText(text, usage));
+  }
+
+  private wrap(text: string, font: FontAlias, size: number, maxWidth: number): string[] {
+    if (!this.embedded) {
+      const avgCharWidth = font === 'F3' ? size * 0.6 : size * 0.5;
+      return wrapText(text, Math.max(24, Math.floor(maxWidth / avgCharWidth)));
+    }
+    const usage = this.embedded[font];
+    const clean = prepareEmbeddedText(text, usage).trim();
+    if (!clean) return [];
+    const fits = (t: string) => usage.measure(t, size) <= maxWidth;
+    const lines: string[] = [];
+    let current = '';
+    for (const word of clean.split(/\s+/)) {
+      const candidate = current ? `${current} ${word}` : word;
+      if (fits(candidate)) {
+        current = candidate;
+        continue;
+      }
+      if (current) lines.push(current);
+      current = '';
+      if (fits(word)) {
+        current = word;
+        continue;
+      }
+      // Break a word longer than the line, e.g. a URL.
+      let piece = '';
+      for (const ch of word) {
+        if (piece && !fits(piece + ch)) {
+          lines.push(piece);
+          piece = '';
+        }
+        piece += ch;
+      }
+      current = piece;
+    }
+    if (current) lines.push(current);
+    return lines;
   }
 
   private get cur(): string[] {
@@ -135,10 +264,10 @@ class PdfCanvasBuilder {
       `0.082 0.224 0.353 rg ${MARGIN_X} ${rectY} ${CONTENT_WIDTH} ${barHeight} re f`
     );
     this.cur.push(
-      `1 1 1 rg BT /F2 15 Tf ${MARGIN_X + 14} ${this.y - 6} Td (${escapePdfString(title)}) Tj ET`
+      `1 1 1 rg BT /F2 15 Tf ${MARGIN_X + 14} ${this.y - 6} Td ${this.str(title, 'F2')} Tj ET`
     );
     this.cur.push(
-      `0.85 0.90 0.96 rg BT /F1 9 Tf ${MARGIN_X + 14} ${this.y - 23} Td (${escapePdfString(subtitle)}) Tj ET`
+      `0.85 0.90 0.96 rg BT /F1 9 Tf ${MARGIN_X + 14} ${this.y - 23} Td ${this.str(subtitle, 'F1')} Tj ET`
     );
     this.cur.push('0 0 0 rg');
     this.y -= barHeight + 14;
@@ -148,7 +277,7 @@ class PdfCanvasBuilder {
     this.ensureSpace(32);
     this.y -= 6;
     this.cur.push(
-      `0.082 0.224 0.353 rg BT /F2 12 Tf ${MARGIN_X} ${this.y} Td (${escapePdfString(heading)}) Tj ET`
+      `0.082 0.224 0.353 rg BT /F2 12 Tf ${MARGIN_X} ${this.y} Td ${this.str(heading, 'F2')} Tj ET`
     );
     this.cur.push(
       `0.82 0.85 0.89 RG 0.7 w ${MARGIN_X} ${this.y - 5} m ${PAGE_WIDTH - MARGIN_X} ${this.y - 5} l S`
@@ -163,14 +292,12 @@ class PdfCanvasBuilder {
     const indent = options?.indent ?? 0;
     const color = options?.color ?? '0.15 0.18 0.24';
     const lineHeight = Math.round((size + 4) * 10) / 10;
-    const avgCharWidth = font === 'F3' ? size * 0.6 : size * 0.5;
-    const maxChars = Math.max(24, Math.floor((CONTENT_WIDTH - indent) / avgCharWidth));
-    const lines = wrapText(text, maxChars);
+    const lines = this.wrap(text, font, size, CONTENT_WIDTH - indent);
 
     for (const line of lines) {
       this.ensureSpace(lineHeight + 2);
       this.cur.push(
-        `${color} rg BT /${font} ${size} Tf ${MARGIN_X + indent} ${this.y} Td (${escapePdfString(line)}) Tj ET`
+        `${color} rg BT /${font} ${size} Tf ${MARGIN_X + indent} ${this.y} Td ${this.str(line, font)} Tj ET`
       );
       this.y -= lineHeight;
     }
@@ -206,9 +333,30 @@ class PdfCanvasBuilder {
     // 1: Catalog (placeholder updated below), 2: Pages (placeholder), 3..5: Fonts
     const catalogId = addObj('');
     const pagesId = addObj('');
-    const fontRegularId = addObj('<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>');
-    const fontBoldId = addObj('<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding >>');
-    const fontMonoId = addObj('<< /Type /Font /Subtype /Type1 /BaseFont /Courier /Encoding /WinAnsiEncoding >>');
+    let fontResources: string;
+    let writeEmbeddedFonts = () => {};
+    if (!this.embedded) {
+      const fontRegularId = addObj('<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>');
+      const fontBoldId = addObj('<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding >>');
+      const fontMonoId = addObj('<< /Type /Font /Subtype /Type1 /BaseFont /Courier /Encoding /WinAnsiEncoding >>');
+      fontResources = `/F1 ${fontRegularId} 0 R /F2 ${fontBoldId} 0 R /F3 ${fontMonoId} 0 R`;
+    } else {
+      // Object numbers are reserved now; the font objects are written after
+      // the pages, once every glyph the document uses is known.
+      const embedded = this.embedded;
+      const reserve = () => {
+        const first = objects.length + 1;
+        for (let i = 0; i < 5; i++) addObj('');
+        return first;
+      };
+      const regularId = reserve();
+      const boldId = reserve();
+      fontResources = `/F1 ${regularId} 0 R /F2 ${boldId} 0 R /F3 ${regularId} 0 R`;
+      writeEmbeddedFonts = () => {
+        embedded.F1.pdfObjects(regularId).forEach((body, i) => { objects[regularId - 1 + i] = body; });
+        embedded.F2.pdfObjects(boldId).forEach((body, i) => { objects[boldId - 1 + i] = body; });
+      };
+    }
 
     const pageIds: number[] = [];
     for (let i = 0; i < totalPages; i++) {
@@ -218,26 +366,27 @@ class PdfCanvasBuilder {
         `0.82 0.85 0.89 RG 0.5 w ${MARGIN_X} 36 m ${PAGE_WIDTH - MARGIN_X} 36 l S`
       );
       pageLines.push(
-        `0.42 0.46 0.52 rg BT /F1 8 Tf ${MARGIN_X} 24 Td (${escapePdfString(
-          `${this.docTitle} | Generated ${this.generatedAt}`
-        )}) Tj ET`
+        `0.42 0.46 0.52 rg BT /F1 8 Tf ${MARGIN_X} 24 Td ${this.str(
+          `${this.docTitle} | Generated ${this.generatedAt}`, 'F1'
+        )} Tj ET`
       );
       const pageNumLabel = `Page ${i + 1} of ${totalPages}`;
       pageLines.push(
-        `0.42 0.46 0.52 rg BT /F1 8 Tf ${PAGE_WIDTH - MARGIN_X - 65} 24 Td (${escapePdfString(
-          pageNumLabel
-        )}) Tj ET`
+        `0.42 0.46 0.52 rg BT /F1 8 Tf ${PAGE_WIDTH - MARGIN_X - 65} 24 Td ${this.str(
+          pageNumLabel, 'F1'
+        )} Tj ET`
       );
 
       const streamStr = pageLines.join('\n');
       const streamBytes = Buffer.byteLength(streamStr, 'latin1');
       const contentId = addObj(`<< /Length ${streamBytes} >>\nstream\n${streamStr}\nendstream`);
       const pageId = addObj(
-        `<< /Type /Page /Parent ${pagesId} 0 R /MediaBox [0 0 ${PAGE_WIDTH} ${PAGE_HEIGHT}] /Resources << /Font << /F1 ${fontRegularId} 0 R /F2 ${fontBoldId} 0 R /F3 ${fontMonoId} 0 R >> >> /Contents ${contentId} 0 R >>`
+        `<< /Type /Page /Parent ${pagesId} 0 R /MediaBox [0 0 ${PAGE_WIDTH} ${PAGE_HEIGHT}] /Resources << /Font << ${fontResources} >> >> /Contents ${contentId} 0 R >>`
       );
       pageIds.push(pageId);
     }
 
+    writeEmbeddedFonts();
     objects[catalogId - 1] = `<< /Type /Catalog /Pages ${pagesId} 0 R >>`;
     objects[pagesId - 1] = `<< /Type /Pages /Kids [${pageIds.map((id) => `${id} 0 R`).join(' ')}] /Count ${pageIds.length} >>`;
 
@@ -280,7 +429,7 @@ export function buildAccountReportPdf(params: {
   findings: PdfFindingRow[];
   cases: PdfCaseRow[];
 }): Buffer {
-  const doc = new PdfCanvasBuilder('Privacy Monitor Exposure & Case Report', params.generatedAt);
+  const doc = new PdfCanvasBuilder('Privacy Monitor Exposure & Case Report', params.generatedAt, needsEmbeddedFont(params));
 
   doc.addBanner(
     'Privacy Monitor - Digital Footprint & Case Report',
@@ -385,7 +534,7 @@ export function buildCaseDossierPdf(params: {
   timeline: PdfCaseEventRow[];
 }): Buffer {
   const { caseItem } = params;
-  const doc = new PdfCanvasBuilder(`Privacy Monitor Case #${caseItem.id}`, params.generatedAt);
+  const doc = new PdfCanvasBuilder(`Privacy Monitor Case #${caseItem.id}`, params.generatedAt, needsEmbeddedFont(params));
 
   doc.addBanner(
     `Incident Dossier - Case #${caseItem.id}`,

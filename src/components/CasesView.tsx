@@ -6,6 +6,7 @@ import {
   FolderPlus,
   Lock,
   Sparkles,
+  Trash2,
 } from 'lucide-react';
 import { apiRequest } from '../lib/api.ts';
 import type { CaseEvent, CaseItem, EvidenceItem, ResponseGuide } from '../lib/types.ts';
@@ -306,6 +307,37 @@ export const CasesView: React.FC<CasesViewProps> = ({
     }
   };
 
+  const handleDeleteEvidence = async (ev: EvidenceItem) => {
+    if (!detail) return;
+    if (!window.confirm(`Permanently delete the evidence file "${ev.name}"? This cannot be undone.`)) return;
+    setError(null);
+    try {
+      await apiRequest(`/api/cases/${detail.caseItem.id}/evidence/${ev.id}`, { method: 'DELETE' });
+      setMsg(`Deleted evidence "${ev.name}".`);
+      await loadDetail(detail.caseItem.id);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not delete evidence.');
+    }
+  };
+
+  const handleDeleteCase = async () => {
+    if (!detail) return;
+    const { id, title: caseTitle } = detail.caseItem;
+    if (!window.confirm(`Permanently delete case "${caseTitle}", including all its evidence files and timeline? This cannot be undone.`)) return;
+    setError(null);
+    try {
+      await apiRequest(`/api/cases/${id}`, { method: 'DELETE' });
+      setMsg(`Deleted case "${caseTitle}".`);
+      setSelectedId(null);
+      setDetail(null);
+      const res = await apiRequest<{ cases: CaseItem[]; categories: string[] }>('/api/cases');
+      setCases(res.cases);
+      setSelectedId(res.cases[0]?.id ?? null);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not delete case.');
+    }
+  };
+
   const parsedDraft = (() => {
     if (!detail?.caseItem.ai_draft) return null;
     try {
@@ -553,6 +585,14 @@ export const CasesView: React.FC<CasesViewProps> = ({
                     <Sparkles className="w-3.5 h-3.5" />
                     {draftLoading ? 'Drafting Notice...' : 'AI Draft Takedown Notice'}
                   </button>
+                  <button
+                    type="button"
+                    onClick={handleDeleteCase}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-red-300 dark:border-red-900 text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/30 px-3 py-2 text-xs font-medium whitespace-nowrap cursor-pointer"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                    Delete Case
+                  </button>
                 </div>
               </div>
 
@@ -691,6 +731,15 @@ export const CasesView: React.FC<CasesViewProps> = ({
                           {downloadingEvidenceId === ev.id
                             ? 'Downloading...'
                             : 'Decrypt & Download'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleDeleteEvidence(ev)}
+                          aria-label={`Delete evidence ${ev.name}`}
+                          className="inline-flex items-center gap-1 rounded border border-red-200 dark:border-red-900 text-red-600 dark:text-red-400 px-2.5 py-1 hover:bg-red-50 dark:hover:bg-red-950/30 shrink-0 cursor-pointer"
+                        >
+                          <Trash2 className="w-3 h-3" />
+                          Delete
                         </button>
                       </div>
                     ))}

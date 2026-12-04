@@ -1,4 +1,27 @@
 const deliveredCodes = new Map<string, string>();
+const deliveredMessages: Array<{ to: string; subject: string; text: string }> = [];
+
+/** Every email sent while the mock is installed, oldest first. */
+export function getDeliveredMessages(): Array<{ to: string; subject: string; text: string }> {
+  return deliveredMessages;
+}
+
+/**
+ * Registers through the two-step email flow (sign-up, then the emailed
+ * code) and returns the final 201 response, as the old one-step call did.
+ */
+export async function registerWithEmailCode(
+  apiFetch: (base: string, path: string, opts: { method?: string; body?: unknown }) => Promise<{ status: number; data: any }>,
+  baseUrl: string,
+  body: Record<string, unknown>
+): Promise<{ status: number; data: any }> {
+  const start = await apiFetch(baseUrl, '/api/auth/register', { method: 'POST', body });
+  if (start.status !== 202) return start;
+  return apiFetch(baseUrl, '/api/auth/register/confirm', {
+    method: 'POST',
+    body: { email: body.email, code: getDeliveredOTP(String(body.email)) },
+  });
+}
 
 export function installEmailMock(): () => void {
   const originalFetch = globalThis.fetch;
@@ -22,20 +45,20 @@ export function installEmailMock(): () => void {
         ? String(body.to[0])
         : String(body.to);
 
+      deliveredMessages.push({
+        to: email.trim().toLowerCase(),
+        subject: String(body.subject || ''),
+        text: String(body.text || ''),
+      });
+
       const match = String(body.text || '')
         .match(/\b\d{6}\b/);
-
-      if (!match) {
-        return new Response(
-          JSON.stringify({ error: 'OTP missing' }),
-          { status: 400 }
+      if (match) {
+        deliveredCodes.set(
+          email.trim().toLowerCase(),
+          match[0]
         );
       }
-
-      deliveredCodes.set(
-        email.trim().toLowerCase(),
-        match[0]
-      );
 
       return new Response(
         JSON.stringify({ id: 'test-email-delivery' }),
@@ -54,6 +77,7 @@ export function installEmailMock(): () => void {
   return () => {
     globalThis.fetch = originalFetch;
     deliveredCodes.clear();
+    deliveredMessages.length = 0;
 
     if (originalKey === undefined) {
       delete process.env.RESEND_API_KEY;

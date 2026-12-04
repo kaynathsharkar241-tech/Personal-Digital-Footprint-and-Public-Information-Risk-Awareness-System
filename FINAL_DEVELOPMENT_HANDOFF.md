@@ -27,9 +27,11 @@ Authentication, email OTP, passkeys, identity enrollment, automatic YuNet/SFace 
 - Production WebAuthn/OAuth requires a known canonical HTTPS public origin and the correct reverse-proxy configuration.
 - Real OSINT results must always come from real configured providers, and unavailable providers must not be replaced by invented findings.
 
-## Deferred to the separate testing phase
+## Testing status
 
-TypeScript compilation, functional and integration tests, three-frame physical-camera validation, threshold calibration, anti-spoofing assessment, live provider checks, production build, runtime startup, and security/deployment verification. **None were executed during this integration.**
+None of the testing below was executed during the original integration. Since then (4 December 2026), TypeScript compilation, the automated Node test suite (84 tests, including live free-provider checks), the Python face-engine unit tests and the production build have been run and pass; see `DEPLOYMENT_REVIEW_STATUS.md`.
+
+Still outstanding: three-frame physical-camera validation, threshold calibration, anti-spoofing assessment, Docker build and runtime startup, and security/deployment verification on the production host.
 
 ## Applying the updated source
 

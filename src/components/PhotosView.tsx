@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { ImagePlus, ShieldCheck, Trash2, Upload } from 'lucide-react';
-import { apiRequest, fileToDataUrl } from '../lib/api.ts';
+import { apiRequest } from '../lib/api.ts';
+import { photoFileToJpeg } from '../lib/image.ts';
 import type { MonitoringPhoto, UserState } from '../lib/types.ts';
 import { ProtectedImage } from './ProtectedImage.tsx';
 
@@ -59,7 +60,7 @@ export const PhotosView: React.FC<PhotosViewProps> = ({
     if (!file) return;
     setError(null);
     try {
-      const dataUrl = await fileToDataUrl(file);
+      const dataUrl = await photoFileToJpeg(file);
       setPreviewDataUrl(dataUrl);
       if (!label) setLabel(file.name.replace(/\.[^.]+$/, ''));
     } catch (err) {
@@ -169,7 +170,7 @@ export const PhotosView: React.FC<PhotosViewProps> = ({
               <span>{previewDataUrl ? 'Change Selected Photo' : 'Choose Image File'}</span>
               <input
                 type="file"
-                accept="image/jpeg,image/png,image/webp"
+                accept="image/jpeg,image/png,image/webp,image/heic,image/heif"
                 onChange={handleFileChange}
                 className="sr-only"
               />

@@ -27,16 +27,13 @@ const EXCLUDE_DIRS = new Set([
   'coverage',
   'release',
   'tests',
-  '.aistudio',
 ]);
 
 const INCLUDE_TOP_LEVEL = [
   'package.json',
-  'bun.lock',
   'tsconfig.json',
   'vite.config.ts',
   'index.html',
-  'metadata.json',
   'capacitor.config.ts',
   'desktop',
   'mobile',

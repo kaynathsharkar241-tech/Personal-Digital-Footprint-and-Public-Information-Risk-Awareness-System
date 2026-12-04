@@ -9,6 +9,7 @@ import {
   getOTPExpiry,
   isEmailConfigured,
   sendVerificationEmail,
+  sendAccountExistsEmail,
 } from './email.ts';
 import type http from 'node:http';
 import path from 'node:path';
@@ -149,6 +150,28 @@ function requireAuth(req: AuthedRequest, res: Response, next: NextFunction) {
   req.userEmail = row.email;
   next();
 }
+
+// Security-sensitive account changes (sign-in methods, recovery material)
+// must be confirmed with the current password, so a stolen session token
+// cannot be turned into persistent access.
+function confirmCurrentPassword(req: AuthedRequest, res: Response): boolean {
+  const password = String(req.body?.currentPassword || '');
+  const row = db
+    .prepare('SELECT password_hash FROM users WHERE id = ?')
+    .get(req.userId!) as { password_hash: string } | undefined;
+  if (!password || !row || !verifySecret(password, row.password_hash)) {
+    res.status(403).json({ error: 'Enter your current password to confirm this change.' });
+    return false;
+  }
+  return true;
+}
+
+// PIN guesses are counted per account across all networks. After
+// PIN_MAX_FAILURES failures PIN sign-in is locked until a successful
+// password sign-in (or PIN_LOCK_MS elapses).
+const PIN_MAX_FAILURES = 10;
+const PIN_LOCK_MS = 24 * 60 * 60 * 1000;
+const pinFailureBucket = (userId: number) => `auth_pin_fail:${userId}`;
 
 function createSessionForUser(userId: number): string {
   const { raw, hash } = generateToken(32);
@@ -573,6 +596,53 @@ export async function createApp(options?: {
   });
 
   // --- Auth & Registration ---
+  const PENDING_REGISTRATION_MS = 15 * 60 * 1000;
+  const MAX_REGISTRATION_CODE_ATTEMPTS = 5;
+  const hashRegistrationCode = (email: string, code: string) =>
+    crypto.createHmac('sha256', SESSION_SIGNING_SECRET).update(`register:${email}:${code}`).digest('hex');
+
+  // Creates a user and everything a new account starts with, atomically.
+  function createAccount(p: {
+    name: string;
+    email: string;
+    passwordHash: string;
+    selfie: { encrypted: Uint8Array; iv: Uint8Array; authTag: Uint8Array };
+    mime: string;
+    selfieHash: string;
+    aiBiometricConsent: boolean;
+    emailVerifiedAt: string | null;
+  }): { userId: number; recoveryCodes: string[] } {
+    const now = utcNow();
+    const codes = generateRecoveryCodes(8);
+    db.exec('BEGIN;');
+    try {
+      const userId = Number(db
+        .prepare('INSERT INTO users (name, email, password_hash, created_at, email_verified_at) VALUES (?, ?, ?, ?, ?)')
+        .run(p.name, p.email, p.passwordHash, now, p.emailVerifiedAt).lastInsertRowid);
+      db.prepare(
+        `INSERT INTO identity_enrollments
+         (user_id, encrypted_selfie, iv, auth_tag, mime, selfie_sha256, consent_at, status, ai_biometric_consent, ai_biometric_consent_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, 'pending_biometric', ?, ?)`
+      ).run(userId, p.selfie.encrypted, p.selfie.iv, p.selfie.authTag, p.mime, p.selfieHash, now,
+        p.aiBiometricConsent ? 1 : 0, p.aiBiometricConsent ? now : null);
+      db.prepare(
+        `INSERT INTO monitors (user_id, full_name, username, terms, frequency, enabled, updated_at)
+         VALUES (?, ?, '', '', 'weekly', 1, ?)`
+      ).run(userId, p.name, now);
+      db.prepare(
+        `INSERT INTO priority_weights (user_id, confidence_weight, severity_weight, recency_weight, updated_at)
+         VALUES (?, 0.45, 0.35, 0.20, ?)`
+      ).run(userId, now);
+      const insertCode = db.prepare('INSERT INTO recovery_codes (user_id, code_hash, created_at) VALUES (?, ?, ?)');
+      for (const c of codes) insertCode.run(userId, c.hash, now);
+      db.exec('COMMIT;');
+      return { userId, recoveryCodes: codes.map((c) => c.plain) };
+    } catch (err) {
+      db.exec('ROLLBACK;');
+      throw err;
+    }
+  }
+
   app.post('/api/auth/register', registerIpLimiter, async (req, res) => {
     try {
       const name = String(req.body?.fullName || '').trim().slice(0, 120);
@@ -612,91 +682,158 @@ export async function createApp(options?: {
       const encSelfie = encryptBuffer(selfieBuf);
       const selfieHash = sha256Hex(selfieBuf);
       const now = utcNow();
-
       const existing = db.prepare('SELECT id FROM users WHERE email = ?').get(email);
+
+      if (isEmailConfigured()) {
+        // Two-step sign-up: the account is created only after the emailed
+        // code is confirmed. An email that already has an account gets a
+        // notice instead of a code, and the reply here is identical, so
+        // sign-up never reveals whether an account exists.
+        db.prepare('DELETE FROM pending_registrations WHERE expires_at < ?').run(now);
+        try {
+          if (existing) {
+            const notice = checkAndConsumeRateLimit({
+              bucket: `register_notice:${email}`,
+              maxAttempts: 1,
+              windowMs: 15 * 60 * 1000,
+              lockDurationMs: 15 * 60 * 1000,
+              increment: true,
+            });
+            if (notice.allowed) await sendAccountExistsEmail(email);
+          } else {
+            const otp = generateEmailOTP();
+            db.prepare(
+              `INSERT INTO pending_registrations
+               (email, name, password_hash, encrypted_selfie, iv, auth_tag, mime, selfie_sha256,
+                ai_biometric_consent, code_hash, attempts, expires_at, created_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
+               ON CONFLICT(email) DO UPDATE SET
+                 name = excluded.name, password_hash = excluded.password_hash,
+                 encrypted_selfie = excluded.encrypted_selfie, iv = excluded.iv, auth_tag = excluded.auth_tag,
+                 mime = excluded.mime, selfie_sha256 = excluded.selfie_sha256,
+                 ai_biometric_consent = excluded.ai_biometric_consent, code_hash = excluded.code_hash,
+                 attempts = 0, expires_at = excluded.expires_at, created_at = excluded.created_at`
+            ).run(
+              email, name, hashSecret(password), encSelfie.encrypted, encSelfie.iv, encSelfie.authTag,
+              mime, selfieHash, aiBiometricConsent ? 1 : 0, hashRegistrationCode(email, otp),
+              new Date(Date.now() + PENDING_REGISTRATION_MS).toISOString().replace(/\.\d{3}Z$/, 'Z'), now
+            );
+            await sendVerificationEmail(email, otp, PENDING_REGISTRATION_MS / 60000);
+          }
+        } catch {
+          if (!existing) db.prepare('DELETE FROM pending_registrations WHERE email = ?').run(email);
+          res.status(503).json({ error: 'Could not send the verification email. Please try again later.' });
+          return;
+        }
+        res.status(202).json({
+          pending: true,
+          email,
+          message: 'Check your email for a six-digit code to finish creating your account. If this email already has an account, we sent sign-in instructions instead.',
+        });
+        return;
+      }
+
+      // Without email delivery there is no way to confirm ownership, so the
+      // account is created straight away (local and demo setups).
       if (existing) {
         res.status(409).json({ error: 'This email address is already registered.' });
         return;
       }
-
-      const insertUser = db
-        .prepare('INSERT INTO users (name, email, password_hash, created_at) VALUES (?, ?, ?, ?)')
-        .run(name, email, hashSecret(password), now);
-      const userId = Number(insertUser.lastInsertRowid);
-
-      db.prepare(
-        `INSERT INTO identity_enrollments
-         (user_id, encrypted_selfie, iv, auth_tag, mime, selfie_sha256, consent_at, status, ai_biometric_consent, ai_biometric_consent_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, 'pending_biometric', ?, ?)`
-      ).run(
-        userId,
-        encSelfie.encrypted,
-        encSelfie.iv,
-        encSelfie.authTag,
-        mime,
-        selfieHash,
-        now,
-        aiBiometricConsent ? 1 : 0,
-        aiBiometricConsent ? now : null
-      );
-
-      db.prepare(
-        `INSERT INTO monitors (user_id, full_name, username, terms, frequency, enabled, updated_at)
-         VALUES (?, ?, '', '', 'weekly', 1, ?)`
-      ).run(userId, name, now);
-
-      db.prepare(
-        `INSERT INTO priority_weights (user_id, confidence_weight, severity_weight, recency_weight, updated_at)
-         VALUES (?, 0.45, 0.35, 0.20, ?)`
-      ).run(userId, now);
-
-      const recoveryCodes = generateRecoveryCodes(8);
-      const insertCode = db.prepare(
-        'INSERT INTO recovery_codes (user_id, code_hash, created_at) VALUES (?, ?, ?)'
-      );
-      for (const c of recoveryCodes) {
-        insertCode.run(userId, c.hash, now);
-      }
-
-      let emailSent = false;
-
-      if (isEmailConfigured()) {
-        const otp = generateEmailOTP();
-        const otpHash = hashEmailOTP(userId, otp, SESSION_SIGNING_SECRET);
-
-        db.prepare(
-          'INSERT INTO email_tokens (user_id, token_hash, expires_at, created_at) VALUES (?, ?, ?, ?)'
-        ).run(userId, otpHash, getOTPExpiry(), now);
-
-        try {
-          await sendVerificationEmail(email, otp);
-          emailSent = true;
-        } catch {
-          db.prepare('DELETE FROM email_tokens WHERE user_id = ? AND token_hash = ?')
-            .run(userId, otpHash);
-        }
-      }
-
+      const { userId, recoveryCodes } = createAccount({
+        name, email, passwordHash: hashSecret(password), selfie: encSelfie, mime, selfieHash,
+        aiBiometricConsent, emailVerifiedAt: null,
+      });
       db.prepare('INSERT INTO notifications (user_id, body, created_at) VALUES (?, ?, ?)').run(
         userId,
         'Account created. Complete email verification and identity review to unlock live search scanning.',
         now
       );
 
-      const sessionToken = createSessionForUser(userId);
-      const userState = getEnrollmentState(userId);
-
       res.status(201).json({
-        token: sessionToken,
-        user: userState,
-        recoveryCodes: recoveryCodes.map((c) => c.plain),
-        emailSent,
-        emailConfigured: isEmailConfigured(),
+        token: createSessionForUser(userId),
+        user: getEnrollmentState(userId),
+        recoveryCodes,
+        emailSent: false,
+        emailConfigured: false,
       });
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Registration failed.' });
     }
   });
+
+  const registerConfirmLimiter = createRateLimitMiddleware({
+    prefix: 'register_confirm_ip',
+    maxAttempts: 20,
+    windowMs: 15 * 60 * 1000,
+    lockDurationMs: 15 * 60 * 1000,
+    message: 'Too many sign-up code attempts from this network. Please wait before trying again.',
+  });
+
+  app.post('/api/auth/register/confirm', registerConfirmLimiter, (req, res) => {
+    const email = String(req.body?.email || '').trim().toLowerCase().slice(0, 254);
+    const code = String(req.body?.code || '').trim();
+    if (!/^\d{6}$/.test(code)) {
+      res.status(400).json({ error: 'Enter the six-digit code from your email.' });
+      return;
+    }
+    const invalid = () =>
+      res.status(400).json({ error: 'That code is invalid or has expired. Start sign-up again to get a new code.' });
+    const now = utcNow();
+    const pending = db.prepare('SELECT * FROM pending_registrations WHERE email = ?').get(email) as
+      | {
+          email: string; name: string; password_hash: string; encrypted_selfie: Uint8Array; iv: Uint8Array;
+          auth_tag: Uint8Array; mime: string; selfie_sha256: string; ai_biometric_consent: number;
+          code_hash: string; attempts: number; expires_at: string;
+        }
+      | undefined;
+    if (!pending || pending.expires_at < now) {
+      if (pending) db.prepare('DELETE FROM pending_registrations WHERE email = ?').run(email);
+      invalid();
+      return;
+    }
+    const expected = Buffer.from(pending.code_hash, 'hex');
+    const actual = Buffer.from(hashRegistrationCode(email, code), 'hex');
+    if (expected.length !== actual.length || !crypto.timingSafeEqual(expected, actual)) {
+      if (pending.attempts + 1 >= MAX_REGISTRATION_CODE_ATTEMPTS) {
+        db.prepare('DELETE FROM pending_registrations WHERE email = ?').run(email);
+      } else {
+        db.prepare('UPDATE pending_registrations SET attempts = attempts + 1 WHERE email = ?').run(email);
+      }
+      invalid();
+      return;
+    }
+    db.prepare('DELETE FROM pending_registrations WHERE email = ?').run(email);
+    if (db.prepare('SELECT id FROM users WHERE email = ?').get(email)) {
+      invalid();
+      return;
+    }
+
+    const { userId, recoveryCodes } = createAccount({
+      name: pending.name,
+      email,
+      passwordHash: pending.password_hash,
+      selfie: { encrypted: pending.encrypted_selfie, iv: pending.iv, authTag: pending.auth_tag },
+      mime: pending.mime,
+      selfieHash: pending.selfie_sha256,
+      aiBiometricConsent: pending.ai_biometric_consent === 1,
+      emailVerifiedAt: now,
+    });
+    db.prepare('INSERT INTO notifications (user_id, body, created_at) VALUES (?, ?, ?)').run(
+      userId,
+      'Account created and email verified. Complete identity review to unlock live search scanning.',
+      now
+    );
+    res.status(201).json({
+      token: createSessionForUser(userId),
+      user: getEnrollmentState(userId),
+      recoveryCodes,
+      emailSent: true,
+      emailConfigured: true,
+    });
+  });
+
+  // Compared against when no real hash exists, to keep sign-in timing even.
+  const DUMMY_SECRET_HASH = hashSecret(crypto.randomBytes(16).toString('hex'));
 
   app.post('/api/auth/login', loginIpLimiter, (req, res) => {
     const email = String(req.body?.email || '').trim().toLowerCase();
@@ -726,7 +863,12 @@ export async function createApp(options?: {
       .prepare('SELECT id, password_hash, fallback_pin_hash FROM users WHERE email = ?')
       .get(email) as { id: number; password_hash: string; fallback_pin_hash: string | null } | undefined;
 
-    if (!user) {
+    // An unknown email, a wrong secret and a missing PIN all get the same
+    // response and take about the same time, so sign-in never reveals
+    // whether an account exists.
+    const noPinConfigured = Boolean(user && method === 'pin' && !user.fallback_pin_hash);
+    if (!user || noPinConfigured) {
+      verifySecret(secret, DUMMY_SECRET_HASH);
       const consumed = checkAndConsumeRateLimit({
         bucket: lockoutBucket,
         maxAttempts: 5,
@@ -737,7 +879,7 @@ export async function createApp(options?: {
       if (!consumed.allowed) {
         res.setHeader('Retry-After', String(consumed.retryAfterSeconds));
         res.status(429).json({
-          error: `Too many failed sign-in attempts. Retry in ${consumed.retryAfterSeconds} second(s).`,
+          error: `Too many failed sign-in attempts. Locked for ${consumed.retryAfterSeconds} second(s).`,
           retryAfterSeconds: consumed.retryAfterSeconds,
         });
         return;
@@ -750,11 +892,31 @@ export async function createApp(options?: {
     if (method === 'password') {
       valid = verifySecret(secret, user.password_hash);
     } else if (method === 'pin') {
-      if (!user.fallback_pin_hash) {
-        res.status(400).json({ error: 'No fallback PIN configured for this account.' });
+      const pinLock = checkAndConsumeRateLimit({
+        bucket: pinFailureBucket(user.id),
+        maxAttempts: PIN_MAX_FAILURES,
+        windowMs: PIN_LOCK_MS,
+        lockDurationMs: PIN_LOCK_MS,
+        increment: false,
+      });
+      if (!pinLock.allowed) {
+        res.setHeader('Retry-After', String(pinLock.retryAfterSeconds));
+        res.status(429).json({
+          error: 'PIN sign-in is locked after too many failed attempts. Sign in with your password or a recovery code.',
+          retryAfterSeconds: pinLock.retryAfterSeconds,
+        });
         return;
       }
-      valid = verifySecret(secret, user.fallback_pin_hash);
+      valid = verifySecret(secret, user.fallback_pin_hash!);
+      if (!valid) {
+        checkAndConsumeRateLimit({
+          bucket: pinFailureBucket(user.id),
+          maxAttempts: PIN_MAX_FAILURES,
+          windowMs: PIN_LOCK_MS,
+          lockDurationMs: PIN_LOCK_MS,
+          increment: true,
+        });
+      }
     } else if (method === 'recovery') {
       const codeHash = sha256Hex(secret.trim().toUpperCase());
       const codeRow = db
@@ -787,12 +949,16 @@ export async function createApp(options?: {
     }
 
     resetRateLimitBucket(lockoutBucket);
+    if (method === 'password' || method === 'pin') {
+      resetRateLimitBucket(pinFailureBucket(user.id));
+    }
     const token = createSessionForUser(user.id);
     res.json({ token, user: getEnrollmentState(user.id) });
   });
 
   // --- Standards-Compliant WebAuthn Passkeys (@simplewebauthn/server) ---
   app.post('/api/auth/passkey/register/options', requireAuth, passkeyLimiter, async (req: AuthedRequest, res) => {
+    if (!confirmCurrentPassword(req, res)) return;
     try {
       const user = db
         .prepare('SELECT id, name, email FROM users WHERE id = ?')
@@ -1119,7 +1285,8 @@ export async function createApp(options?: {
     res.json({ passkeys: rows });
   });
 
-  app.delete('/api/auth/passkeys/:id', requireAuth, (req: AuthedRequest, res) => {
+  app.delete('/api/auth/passkeys/:id', requireAuth, sensitiveAccountLimiter, (req: AuthedRequest, res) => {
+    if (!confirmCurrentPassword(req, res)) return;
     db.prepare('DELETE FROM passkeys WHERE id = ? AND user_id = ?').run(
       Number(req.params.id),
       req.userId!
@@ -1414,12 +1581,14 @@ try {
     }
   });
 
-  app.delete('/api/auth/google/link', requireAuth, (req: AuthedRequest, res) => {
+  app.delete('/api/auth/google/link', requireAuth, sensitiveAccountLimiter, (req: AuthedRequest, res) => {
+    if (!confirmCurrentPassword(req, res)) return;
     db.prepare("UPDATE users SET google_sub = '' WHERE id = ?").run(req.userId!);
     res.json({ ok: true, user: getEnrollmentState(req.userId!) });
   });
 
   app.post('/api/auth/pin', requireAuth, sensitiveAccountLimiter, (req: AuthedRequest, res) => {
+    if (!confirmCurrentPassword(req, res)) return;
     const pin = String(req.body?.pin || '').trim();
     if (!/^\d{4,8}$/.test(pin)) {
       res.status(400).json({ error: 'Fallback PIN must be 4 to 8 digits.' });
@@ -1429,6 +1598,7 @@ try {
       hashSecret(pin),
       req.userId!
     );
+    resetRateLimitBucket(pinFailureBucket(req.userId!));
     res.json({ ok: true, user: getEnrollmentState(req.userId!) });
   });
 
@@ -1437,6 +1607,7 @@ try {
     requireAuth,
     sensitiveAccountLimiter,
     (req: AuthedRequest, res) => {
+      if (!confirmCurrentPassword(req, res)) return;
       const now = utcNow();
       db.prepare('DELETE FROM recovery_codes WHERE user_id = ?').run(req.userId!);
       const codes = generateRecoveryCodes(8);
@@ -1622,6 +1793,15 @@ try {
       return;
     }
 
+    // Consent is checked before the challenge is consumed or any frame is
+    // processed, so no face detection runs without it.
+    if (req.body?.localBiometricConsent !== true) {
+      res.status(400).json({
+        error: 'Explicit local biometric comparison consent is required.'
+      });
+      return;
+    }
+
     const row = db
       .prepare('SELECT status, issued_at, expires_at FROM local_camera_challenges WHERE id = ? AND user_id = ?')
       .get(challengeId, req.userId!) as
@@ -1715,13 +1895,6 @@ try {
       return;
     }
 
-    if (req.body?.localBiometricConsent !== true) {
-      res.status(400).json({
-        error: 'Explicit local biometric comparison consent is required.'
-      });
-      return;
-    }
-
     let reference: Buffer;
 
     try {
@@ -1793,7 +1966,9 @@ try {
       void reverifyUserPhotos(req.userId!);
     }
 
-    res.json({ status, confidence, message, similarities, user: getEnrollmentState(req.userId!) });
+    // Raw similarity scores are not returned: the UI does not use them, and
+    // exact scores would help someone tune a spoofing attempt.
+    res.json({ status, confidence, message, user: getEnrollmentState(req.userId!) });
   });
 
   // Automatic biometric verification readiness.
@@ -1846,7 +2021,18 @@ try {
     res.json({ photos });
   });
 
-  app.post('/api/photos', requireAuth, async (req: AuthedRequest, res) => {
+  // Each upload starts a local face-matching process (and a Gemini call when
+  // AI screening is enabled). The 20-photo cap alone can be bypassed by
+  // deleting and re-uploading, so uploads are also limited per hour.
+  const photoUploadLimiter = createRateLimitMiddleware({
+    prefix: 'photo_upload',
+    maxAttempts: 30,
+    windowMs: 60 * 60 * 1000,
+    keyFn: (req) => String((req as AuthedRequest).userId),
+    message: 'Photo upload limit reached (30 per hour). Please try again later.',
+  });
+
+  app.post('/api/photos', requireAuth, photoUploadLimiter, async (req: AuthedRequest, res) => {
     try {
       const count = (
         db.prepare('SELECT COUNT(*) AS n FROM monitoring_photos WHERE user_id = ?').get(req.userId!) as {
@@ -2041,7 +2227,7 @@ try {
   app.get('/api/image-discovery/results', requireAuth, (req: AuthedRequest, res) => {
     const results = db.prepare(
       `SELECT r.id, r.run_id, r.asset_id, r.image_url, r.source_url, r.title,
-              r.snippet, r.thumbnail_url, r.created_at,
+              r.snippet, r.thumbnail_url, r.created_at, r.match_kind,
               a.asset_type AS identifier_type, a.value AS identifier_value
        FROM image_discovery_results r
        LEFT JOIN identity_assets a ON a.id = r.asset_id AND a.user_id = r.user_id
@@ -2056,16 +2242,22 @@ try {
       result_count: number;
       created_at: string;
     }>;
+    // Successful runs are stored as 'completed' ('ok' is accepted for older rows).
+    const isCompleted = (status: string) => status === 'completed' || status === 'ok';
     const runs = storedRuns.map((run) => ({
       id: run.id,
-      status: run.status === 'ok' ? 'completed' : 'unavailable',
+      status: isCompleted(run.status) ? 'completed' : 'unavailable',
       result_count: run.result_count,
-      message: run.status === 'ok'
+      message: isCompleted(run.status)
         ? 'Public image search completed.'
         : 'Public image search could not be completed. Please try again later.',
       created_at: run.created_at,
     }));
-    res.json({ results, runs });
+    res.json({
+      results,
+      runs,
+      selfieSearchConfigured: Boolean((process.env.GOOGLE_VISION_API_KEY || process.env.GOOGLE_API_KEY)?.trim()),
+    });
   });
 
   app.post('/api/image-discovery/run', requireAuth, async (req: AuthedRequest, res) => {
@@ -2115,6 +2307,16 @@ try {
       return;
     }
 
+    // A search that reached Google but failed is still recorded, so it shows
+    // in the history as unavailable rather than disappearing.
+    let query = '';
+    const recordFailedRun = (message: string) => {
+      db.prepare(
+        `INSERT INTO image_discovery_runs (user_id, provider, query, status, result_count, message, created_at)
+         VALUES (?, 'google_custom_search_images', ?, 'unavailable', 0, ?, ?)`
+      ).run(req.userId!, query, message, utcNow());
+    };
+
     try {
       const placeholders = requestedIds.map(() => '?').join(',');
       const assets = db.prepare(
@@ -2127,7 +2329,7 @@ try {
         return;
       }
 
-      const query = buildImageSearchQuery(assets.map((asset) => asset.value));
+      query = buildImageSearchQuery(assets.map((asset) => asset.value));
       const url = new URL('https://www.googleapis.com/customsearch/v1');
       url.searchParams.set('key', apiKey);
       url.searchParams.set('cx', engineId);
@@ -2140,10 +2342,12 @@ try {
         signal: AbortSignal.timeout(15000),
       });
       if (response.status === 429 || response.status === 403) {
+        recordFailedRun(`Google quota or access limit (HTTP ${response.status}).`);
         res.status(503).json({ error: 'Google image search quota or access limit reached.', providerStatus: 'rate_limited' });
         return;
       }
       if (!response.ok) {
+        recordFailedRun(`Google returned HTTP ${response.status}.`);
         res.status(502).json({ error: `Google image search returned HTTP ${response.status}.`, providerStatus: 'error' });
         return;
       }
@@ -2167,6 +2371,14 @@ try {
          (user_id, run_id, asset_id, image_url, source_url, title, snippet, thumbnail_url, created_at)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
       );
+      // Link each result to the identifier it matches: the only one searched,
+      // or the first whose value appears in the result's title, snippet or page URL.
+      const matchAssetId = (text: string): number | null => {
+        if (assets.length === 1) return assets[0].id;
+        const haystack = text.toLowerCase();
+        const hit = assets.find((asset) => asset.value.trim().length >= 2 && haystack.includes(asset.value.trim().toLowerCase()));
+        return hit ? hit.id : null;
+      };
       let count = 0;
       for (const item of (payload.items || []).slice(0, 10)) {
         const imageUrl = String(item.link || '');
@@ -2174,7 +2386,9 @@ try {
         const thumbnailUrl = String(item.image?.thumbnailLink || '');
         if (!/^https:\/\//i.test(imageUrl) || !/^https:\/\//i.test(sourceUrl)) continue;
         const result = insert.run(
-          req.userId!, runId, null, imageUrl, sourceUrl,
+          req.userId!, runId,
+          matchAssetId(`${item.title || ''} ${item.snippet || ''} ${sourceUrl}`),
+          imageUrl, sourceUrl,
           String(item.title || '').slice(0, 220),
           String(item.snippet || '').slice(0, 700),
           /^https:\/\//i.test(thumbnailUrl) ? thumbnailUrl : '',
@@ -2190,7 +2404,140 @@ try {
       res.json({ ok: true, runId, resultCount: count, message, provider: 'Google Programmable Search Images' });
     } catch (error) {
       const message = error instanceof Error ? error.message : 'Image discovery failed.';
+      if (query) recordFailedRun(message.slice(0, 200));
       res.status(502).json({ error: message, providerStatus: 'error' });
+    }
+  });
+
+  // Reverse image search of the enrollment selfie with Google Cloud Vision
+  // web detection: finds public pages that show exact or edited copies of
+  // that photo. Visually similar images (often other people) are not stored.
+  app.post('/api/image-discovery/selfie-search', requireAuth, async (req: AuthedRequest, res) => {
+    if (req.body?.consent !== true) {
+      res.status(400).json({ error: 'Confirm that your enrollment selfie may be sent to Google Cloud Vision for this search.' });
+      return;
+    }
+    const enrollment = db.prepare(
+      `SELECT u.email_verified_at, e.status AS selfie_status, e.encrypted_selfie, e.iv, e.auth_tag
+       FROM users u LEFT JOIN identity_enrollments e ON e.user_id = u.id
+       WHERE u.id = ?`
+    ).get(req.userId!) as
+      | { email_verified_at: string | null; selfie_status: string | null; encrypted_selfie: Uint8Array | null; iv: Uint8Array | null; auth_tag: Uint8Array | null }
+      | undefined;
+    if (!enrollment?.email_verified_at || enrollment.selfie_status !== 'biometric_verified' || !enrollment.encrypted_selfie) {
+      res.status(403).json({ error: 'Verify your email and complete local biometric enrollment before searching for your selfie.' });
+      return;
+    }
+    const apiKey = (process.env.GOOGLE_VISION_API_KEY || process.env.GOOGLE_API_KEY)?.trim();
+    if (!apiKey) {
+      res.status(503).json({ error: 'Selfie search is not configured (GOOGLE_VISION_API_KEY). No search was performed.' });
+      return;
+    }
+    const rate = checkAndConsumeRateLimit({
+      bucket: `selfie-search:${req.userId}`,
+      maxAttempts: 3,
+      windowMs: 24 * 60 * 60 * 1000,
+      lockDurationMs: 24 * 60 * 60 * 1000,
+      increment: true,
+    });
+    if (!rate.allowed) {
+      res.setHeader('Retry-After', String(rate.retryAfterSeconds));
+      res.status(429).json({ error: 'Selfie search is limited to 3 searches per day. Try again later.' });
+      return;
+    }
+
+    const query = 'Enrollment selfie (reverse image search)';
+    const recordRun = (status: 'completed' | 'unavailable', count: number, message: string) => Number(db.prepare(
+      `INSERT INTO image_discovery_runs (user_id, provider, query, status, result_count, message, created_at)
+       VALUES (?, 'google_cloud_vision_web', ?, ?, ?, ?, ?)`
+    ).run(req.userId!, query, status, count, message, utcNow()).lastInsertRowid);
+
+    try {
+      const selfie = decryptBuffer(enrollment.encrypted_selfie, enrollment.iv!, enrollment.auth_tag!);
+      const response = await fetch('https://vision.googleapis.com/v1/images:annotate', {
+        method: 'POST',
+        // The key goes in a header, never in a URL that could be logged.
+        headers: { 'Content-Type': 'application/json', 'X-Goog-Api-Key': apiKey },
+        signal: AbortSignal.timeout(20000),
+        body: JSON.stringify({
+          requests: [{ image: { content: selfie.toString('base64') }, features: [{ type: 'WEB_DETECTION', maxResults: 30 }] }],
+        }),
+      });
+      const payload = await response.json().catch(() => ({})) as {
+        responses?: Array<{
+          error?: { message?: string };
+          webDetection?: {
+            fullMatchingImages?: Array<{ url?: string }>;
+            partialMatchingImages?: Array<{ url?: string }>;
+            pagesWithMatchingImages?: Array<{
+              url?: string;
+              pageTitle?: string;
+              fullMatchingImages?: Array<{ url?: string }>;
+              partialMatchingImages?: Array<{ url?: string }>;
+            }>;
+          };
+        }>;
+      };
+      const first = payload.responses?.[0];
+      if (!response.ok || first?.error) {
+        const quota = response.status === 429 || response.status === 403;
+        console.warn('[selfie-search] Google Cloud Vision error', response.status, first?.error?.message || '');
+        recordRun('unavailable', 0, `Google Cloud Vision returned HTTP ${response.status}.`);
+        res.status(quota ? 503 : 502).json({
+          error: quota
+            ? 'Google Cloud Vision quota or access limit reached. Check that the Vision API is enabled for this key.'
+            : 'Google Cloud Vision could not complete this search. Please try again later.',
+          providerStatus: quota ? 'rate_limited' : 'error',
+        });
+        return;
+      }
+
+      const web = first?.webDetection || {};
+      const isHttps = (u: unknown): u is string => typeof u === 'string' && /^https:\/\//i.test(u) && u.length <= 2000;
+      const stripTags = (t: string) => t.replace(/<[^>]*>/g, '').replace(/&amp;/g, '&').replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&lt;/g, '<').replace(/&gt;/g, '>').trim();
+      const rows: Array<{ imageUrl: string; sourceUrl: string; title: string; kind: 'selfie_full' | 'selfie_partial' }> = [];
+      const pageImages = new Set<string>();
+      for (const page of web.pagesWithMatchingImages || []) {
+        if (!isHttps(page.url)) continue;
+        const full = (page.fullMatchingImages || []).find((i) => isHttps(i.url))?.url;
+        const partial = (page.partialMatchingImages || []).find((i) => isHttps(i.url))?.url;
+        const imageUrl = full || partial;
+        if (!imageUrl) continue;
+        pageImages.add(imageUrl);
+        rows.push({ imageUrl, sourceUrl: page.url, title: stripTags(page.pageTitle || ''), kind: full ? 'selfie_full' : 'selfie_partial' });
+      }
+      // Copies Google found without a page: the image itself is the source.
+      for (const [list, kind] of [[web.fullMatchingImages, 'selfie_full'], [web.partialMatchingImages, 'selfie_partial']] as const) {
+        for (const img of list || []) {
+          if (!isHttps(img.url) || pageImages.has(img.url)) continue;
+          rows.push({ imageUrl: img.url, sourceUrl: img.url, title: '', kind });
+        }
+      }
+
+      const runId = recordRun('completed', 0, '');
+      const insert = db.prepare(
+        `INSERT OR IGNORE INTO image_discovery_results
+         (user_id, run_id, asset_id, image_url, source_url, title, snippet, thumbnail_url, created_at, match_kind)
+         VALUES (?, ?, NULL, ?, ?, ?, ?, '', ?, ?)`
+      );
+      const now = utcNow();
+      let count = 0;
+      for (const row of rows.slice(0, 40)) {
+        const snippet = row.kind === 'selfie_full'
+          ? 'Google found an exact copy of your enrollment selfie here.'
+          : 'Google found a cropped or edited copy of your enrollment selfie here.';
+        count += Number(insert.run(req.userId!, runId, row.imageUrl, row.sourceUrl, row.title.slice(0, 220), snippet, now, row.kind).changes);
+      }
+      const message = count
+        ? `Google Cloud Vision found ${count} new public page(s) or image(s) showing copies of your enrollment selfie. Review each one: a match is not proof of misuse.`
+        : 'Google Cloud Vision found no new public copies of your enrollment selfie.';
+      db.prepare('UPDATE image_discovery_runs SET result_count = ?, message = ? WHERE id = ? AND user_id = ?')
+        .run(count, message, runId, req.userId!);
+      res.json({ ok: true, runId, resultCount: count, message, provider: 'Google Cloud Vision web detection' });
+    } catch (error) {
+      console.warn('[selfie-search] failed', error instanceof Error ? error.message : error);
+      recordRun('unavailable', 0, 'Network or processing failure.');
+      res.status(502).json({ error: 'Selfie search could not be completed. Please try again later.', providerStatus: 'error' });
     }
   });
 
@@ -2447,6 +2794,27 @@ try {
       return;
     }
 
+    // One scan makes ~25 requests to 16 outside services, including about 9
+    // Google queries against an app-wide daily quota and paid APIs. Limit
+    // manual scans per user: one every 5 minutes and 20 per day. Only scans
+    // that pass every check above count against the limit.
+    const scanLimits = [
+      { bucket: `scan_live_interval:${userId}`, maxAttempts: 1, windowMs: 5 * 60 * 1000 },
+      { bucket: `scan_live_daily:${userId}`, maxAttempts: 20, windowMs: 24 * 60 * 60 * 1000 },
+    ];
+    for (const limit of scanLimits) {
+      const check = checkAndConsumeRateLimit({ ...limit, increment: false });
+      if (!check.allowed) {
+        res.setHeader('Retry-After', String(check.retryAfterSeconds));
+        res.status(429).json({
+          error: `Scan limit reached (one every 5 minutes, 20 per day). Try again in ${Math.ceil(check.retryAfterSeconds / 60)} minute(s).`,
+          retryAfterSeconds: check.retryAfterSeconds,
+        });
+        return;
+      }
+    }
+    for (const limit of scanLimits) checkAndConsumeRateLimit({ ...limit, increment: true });
+
     const now = utcNow();
     const authorizedAt = monitor.authorization_at || now;
     if (req.body?.authorized === true && !monitor.authorization_confirmed) {
@@ -2626,8 +2994,13 @@ try {
       requestedStatus === 'False Positive'
     ) {
       verificationStatus = requestedStatus;
+    } else if (!requestedStatus && typeof req.body?.verified === 'boolean') {
+      // Older clients send verified: true/false instead of a status.
+      verificationStatus = req.body.verified ? 'Verified Match' : 'Unverified';
     } else {
-      verificationStatus = req.body?.verified ? 'Verified Match' : 'Unverified';
+      // Never silently reset a finding because of an unrecognised value.
+      res.status(400).json({ error: 'Choose a valid verification status.' });
+      return;
     }
     const hasExplicitNote = typeof req.body?.note === 'string';
     const nextNote = hasExplicitNote ? String(req.body.note).trim().slice(0, 500) : existing.review_note;
@@ -2665,7 +3038,17 @@ try {
     });
   });
 
-  app.post('/api/findings/:id/ai-assess', requireAuth, async (req: AuthedRequest, res) => {
+  // Each AI request is a paid Gemini call. Assessments, overviews and case
+  // drafts share one per-user limit.
+  const aiRequestLimiter = createRateLimitMiddleware({
+    prefix: 'ai_requests',
+    maxAttempts: 20,
+    windowMs: 60 * 60 * 1000,
+    keyFn: (req) => String((req as AuthedRequest).userId),
+    message: 'AI request limit reached (20 per hour). Please try again later.',
+  });
+
+  app.post('/api/findings/:id/ai-assess', requireAuth, aiRequestLimiter, async (req: AuthedRequest, res) => {
     const finding = db
       .prepare('SELECT * FROM findings WHERE id = ? AND user_id = ?')
       .get(Number(req.params.id), req.userId!) as
@@ -2689,7 +3072,7 @@ try {
     }
   });
 
-  app.post('/api/ai/overview', requireAuth, async (req: AuthedRequest, res) => {
+  app.post('/api/ai/overview', requireAuth, aiRequestLimiter, async (req: AuthedRequest, res) => {
     const userId = req.userId!;
     const findings = db
       .prepare(
@@ -2706,7 +3089,8 @@ try {
     for (const c of CATEGORIES) categoryCounts[c] = 0;
     for (const f of findings) categoryCounts[f.category] = (categoryCounts[f.category] || 0) + 1;
 
-    const score = getExposureScore(userId) ?? 0;
+    // null when the questionnaire is incomplete: never report it as a 0 score.
+    const score = getExposureScore(userId);
     try {
       const overview = await generateExposureOverview({
         exposureScore: score,
@@ -2740,7 +3124,9 @@ try {
 
     const escapeCsv = (val: unknown) => {
       let s = String(val ?? '');
-      if (/^[=+\-@]/.test(s)) s = `'${s}`;
+      // Neutralise spreadsheet formulas, including ones hidden behind a
+      // leading tab or carriage return.
+      if (/^[=+\-@\t\r]/.test(s)) s = `'${s}`;
       return `"${s.replace(/"/g, '""')}"`;
     };
 
@@ -2849,7 +3235,9 @@ try {
       .all(req.userId!) as Array<{ question_id: number; value: number }>;
     const answers: Record<number, number> = {};
     for (const r of rows) answers[r.question_id] = r.value;
-    res.json({ questions: QUESTIONS, answers, score: getExposureScore(req.userId!) });
+    // Scoring weights stay on the server; the screen only needs the questions.
+    const questions = QUESTIONS.map(({ id, text, options }) => ({ id, text, options }));
+    res.json({ questions, answers, score: getExposureScore(req.userId!) });
   });
 
   app.post('/api/questionnaire', requireAuth, (req: AuthedRequest, res) => {
@@ -2858,18 +3246,30 @@ try {
       res.status(400).json({ error: 'Provide answers for all questions.' });
       return;
     }
+    // Validate every answer before saving any, so a rejected submission never
+    // leaves a mix of old and new answers behind.
+    const values: Array<[number, number]> = [];
+    for (const q of QUESTIONS) {
+      const raw = answers[String(q.id)];
+      const val = typeof raw === 'number' || typeof raw === 'string' ? Number(raw) : NaN;
+      if (val !== 0 && val !== 1 && val !== 2) {
+        res.status(400).json({ error: `Complete question ${q.id}.` });
+        return;
+      }
+      values.push([q.id, val]);
+    }
     const now = utcNow();
     const stmt = db.prepare(
       `INSERT INTO answers (user_id, question_id, value, updated_at) VALUES (?, ?, ?, ?)
        ON CONFLICT(user_id, question_id) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`
     );
-    for (const q of QUESTIONS) {
-      const val = Number(answers[String(q.id)]);
-      if (val !== 0 && val !== 1 && val !== 2) {
-        res.status(400).json({ error: `Complete question ${q.id}.` });
-        return;
-      }
-      stmt.run(req.userId!, q.id, val, now);
+    db.exec('BEGIN;');
+    try {
+      for (const [questionId, val] of values) stmt.run(req.userId!, questionId, val, now);
+      db.exec('COMMIT;');
+    } catch (err) {
+      db.exec('ROLLBACK;');
+      throw err;
     }
     const score = getExposureScore(req.userId!);
     res.json({ score });
@@ -2880,9 +3280,16 @@ try {
     const monitor = db
       .prepare('SELECT full_name, username, terms FROM monitors WHERE user_id = ?')
       .get(req.userId!) as { full_name: string; username: string; terms: string } | undefined;
-    const rawTerms = monitor
-      ? [monitor.full_name, monitor.username, ...monitor.terms.split(',')]
-      : [];
+    // Include identifiers saved in the Identity Manager, as scans do.
+    // Domains are left out: they are not people-search terms.
+    const assetValues = (db.prepare(
+      `SELECT value FROM identity_assets
+       WHERE user_id = ? AND authorized = 1 AND asset_type != 'domain' ORDER BY id ASC`
+    ).all(req.userId!) as Array<{ value: string }>).map((a) => a.value);
+    const rawTerms = [
+      ...(monitor ? [monitor.full_name, monitor.username, ...monitor.terms.split(',')] : []),
+      ...assetValues,
+    ];
     const terms = Array.from(new Set(rawTerms.map((t) => t.trim()).filter((t) => t.length >= 2))).slice(0, 12);
     const links = terms.map((term) => ({
       term,
@@ -2898,6 +3305,11 @@ try {
   });
 
   // --- Cases & Encrypted Evidence Vault ---
+  // Evidence is stored in the database (up to 5 MB per file), so cases and
+  // files per case are capped to keep one account from filling the disk.
+  const MAX_CASES_PER_USER = 100;
+  const MAX_EVIDENCE_PER_CASE = 20;
+
   app.get('/api/cases', requireAuth, (req: AuthedRequest, res) => {
     const cases = db
       .prepare('SELECT * FROM cases WHERE user_id = ? ORDER BY id DESC')
@@ -2918,6 +3330,12 @@ try {
     }
     if (url && !/^https?:\/\//i.test(url)) {
       res.status(400).json({ error: 'Reference URL must start with http:// or https://.' });
+      return;
+    }
+
+    const caseCount = (db.prepare('SELECT COUNT(*) AS n FROM cases WHERE user_id = ?').get(req.userId!) as { n: number }).n;
+    if (caseCount >= MAX_CASES_PER_USER) {
+      res.status(429).json({ error: `Case limit (${MAX_CASES_PER_USER}) reached. Delete a case you no longer need first.` });
       return;
     }
 
@@ -3067,7 +3485,7 @@ try {
     res.send(pdfBuffer);
   });
 
-  app.post('/api/cases/:id/ai-draft', requireAuth, async (req: AuthedRequest, res) => {
+  app.post('/api/cases/:id/ai-draft', requireAuth, aiRequestLimiter, async (req: AuthedRequest, res) => {
     const caseItem = db
       .prepare('SELECT id, title, category, description, url FROM cases WHERE id = ? AND user_id = ?')
       .get(Number(req.params.id), req.userId!) as
@@ -3098,6 +3516,12 @@ try {
       .get(caseId, req.userId!);
     if (!owned) {
       res.status(404).json({ error: 'Case not found.' });
+      return;
+    }
+
+    const evidenceCount = (db.prepare('SELECT COUNT(*) AS n FROM evidence WHERE case_id = ?').get(caseId) as { n: number }).n;
+    if (evidenceCount >= MAX_EVIDENCE_PER_CASE) {
+      res.status(429).json({ error: `Evidence limit (${MAX_EVIDENCE_PER_CASE} files per case) reached. Delete a file first.` });
       return;
     }
 
@@ -3150,6 +3574,42 @@ try {
     );
 
     res.status(201).json({ id: Number(info.lastInsertRowid), name, mime });
+  });
+
+  app.delete('/api/cases/:id/evidence/:eid', requireAuth, (req: AuthedRequest, res) => {
+    const caseId = Number(req.params.id);
+    const caseRow = db
+      .prepare('SELECT status FROM cases WHERE id = ? AND user_id = ?')
+      .get(caseId, req.userId!) as { status: string } | undefined;
+    if (!caseRow) {
+      res.status(404).json({ error: 'Case not found.' });
+      return;
+    }
+    const ev = db
+      .prepare('SELECT id, name FROM evidence WHERE id = ? AND case_id = ?')
+      .get(Number(req.params.eid), caseId) as { id: number; name: string } | undefined;
+    if (!ev) {
+      res.status(404).json({ error: 'Evidence not found.' });
+      return;
+    }
+    db.prepare('DELETE FROM evidence WHERE id = ? AND case_id = ?').run(ev.id, caseId);
+    db.prepare(
+      `INSERT INTO case_events (case_id, user_id, event_type, status, summary, created_at)
+       VALUES (?, ?, 'evidence_deleted', ?, ?, ?)`
+    ).run(caseId, req.userId!, caseRow.status, `Deleted evidence "${ev.name}".`, utcNow());
+    res.json({ ok: true });
+  });
+
+  // Deleting a case removes its evidence files and timeline (ON DELETE CASCADE).
+  app.delete('/api/cases/:id', requireAuth, (req: AuthedRequest, res) => {
+    const result = db
+      .prepare('DELETE FROM cases WHERE id = ? AND user_id = ?')
+      .run(Number(req.params.id), req.userId!);
+    if (!result.changes) {
+      res.status(404).json({ error: 'Case not found.' });
+      return;
+    }
+    res.json({ ok: true });
   });
 
   app.get('/api/cases/:id/evidence/:eid', requireAuth, (req: AuthedRequest, res) => {
@@ -3210,7 +3670,13 @@ try {
       hashSecret(newPassword),
       req.userId!
     );
-    res.json({ ok: true });
+    // End every other session so a stolen token stops working once the
+    // password is changed. The session making this request stays signed in.
+    const currentTokenHash = sha256Hex((req.headers.authorization || '').slice(7).trim());
+    const revoked = db
+      .prepare('DELETE FROM sessions WHERE user_id = ? AND token_hash != ?')
+      .run(req.userId!, currentTokenHash);
+    res.json({ ok: true, otherSessionsRevoked: Number(revoked.changes) });
   });
 
   app.delete('/api/settings/account', requireAuth, sensitiveAccountLimiter, (req: AuthedRequest, res) => {
@@ -3238,6 +3704,12 @@ try {
       .all() as Array<{ user_id: number }>;
     for (const row of verifiedUsers) void reverifyUserPhotos(row.user_id);
   }
+
+  // Unknown API paths must not fall through to the SPA index.html fallback,
+  // which would answer a mistyped or removed endpoint with 200 and HTML.
+  app.all('/api/*', (_req, res) => {
+    res.status(404).json({ error: 'Not found.' });
+  });
 
   // --- Vite / Static Serving ---
   if (!options?.skipVite) {
@@ -3273,6 +3745,18 @@ try {
       app.use(vite.middlewares);
     } else {
       const distDir = path.resolve(process.cwd(), 'dist');
+      // dist/biometric holds the ONNX face models copied for the native
+      // mobile build (~39 MB). The web app never loads them, so they are not
+      // served over HTTP.
+      app.use('/biometric', (_req, res) => {
+        res.status(404).json({ error: 'Not found.' });
+      });
+      // Hashed build assets never change under the same name: cache for a year.
+      // A missing asset (e.g. an old tab after a redeploy) gets a 404, not the app page.
+      app.use('/assets', express.static(path.join(distDir, 'assets'), { immutable: true, maxAge: '1y' }));
+      app.use('/assets', (_req, res) => {
+        res.status(404).type('text/plain').send('Not found');
+      });
       app.use(express.static(distDir));
       app.get('*', (_req, res) => {
         res.sendFile(path.join(distDir, 'index.html'));

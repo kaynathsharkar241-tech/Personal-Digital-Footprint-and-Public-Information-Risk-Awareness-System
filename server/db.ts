@@ -72,6 +72,24 @@ db.exec(`
     created_at TEXT NOT NULL
   );
 
+  -- Sign-ups waiting for their emailed code. The account is created only
+  -- once the code is confirmed. Short-lived; never backed up.
+  CREATE TABLE IF NOT EXISTS pending_registrations (
+    email TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    password_hash TEXT NOT NULL,
+    encrypted_selfie BLOB NOT NULL,
+    iv BLOB NOT NULL,
+    auth_tag BLOB NOT NULL,
+    mime TEXT NOT NULL,
+    selfie_sha256 TEXT NOT NULL,
+    ai_biometric_consent INTEGER NOT NULL DEFAULT 0,
+    code_hash TEXT NOT NULL,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    expires_at TEXT NOT NULL,
+    created_at TEXT NOT NULL
+  );
+
   CREATE TABLE IF NOT EXISTS identity_enrollments (
     user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
     encrypted_selfie BLOB NOT NULL,
@@ -336,6 +354,8 @@ db.exec(
 );
 
 ensureColumn('monitors', 'domains', "TEXT NOT NULL DEFAULT ''");
+// 'identifier' (text search) or 'selfie_full' / 'selfie_partial' (reverse search of the enrollment selfie).
+ensureColumn('image_discovery_results', 'match_kind', "TEXT NOT NULL DEFAULT 'identifier'");
 ensureColumn('monitors', 'authorization_confirmed', 'INTEGER NOT NULL DEFAULT 0');
 ensureColumn('monitors', 'authorization_at', 'TEXT');
 ensureColumn('monitors', 'last_scheduled_scan_at', 'TEXT');

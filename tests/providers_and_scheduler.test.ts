@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { installEmailMock, getDeliveredOTP } from './emailMock.ts';
+import { installEmailMock, registerWithEmailCode } from './emailMock.ts';
 import { after, before, describe, it } from 'node:test';
 import {
   apiFetch,
@@ -23,26 +23,17 @@ describe('OSINT Provider Coverage, Scheduled Worker & Live Free API Tests', () =
     closeServer = srv.close;
 
     // Register user + verify email + mark biometric verification as passed
-    const reg = await apiFetch(baseUrl, '/api/auth/register', {
-      method: 'POST',
-      body: {
-        fullName: 'Octocat Security',
-        email: 'security-test@gmail.com',
-        password: 'ScanUserPassword#2026!',
-        biometricConsent: true,
-        selfieDataUrl: makeValidPngDataUrl(),
-      },
+    const reg = await registerWithEmailCode(apiFetch, baseUrl, {
+      fullName: 'Octocat Security',
+      email: 'security-test@gmail.com',
+      password: 'ScanUserPassword#2026!',
+      biometricConsent: true,
+      selfieDataUrl: makeValidPngDataUrl(),
     });
     assert.equal(reg.status, 201);
+    assert.equal(reg.data.user.emailVerified, true);
     userToken = reg.data.token as string;
     userId = reg.data.user.id as number;
-
-    const verify = await apiFetch(baseUrl, '/api/auth/verify-email/confirm', {
-      method: 'POST',
-      token: userToken,
-      body: { token: getDeliveredOTP('security-test@gmail.com') },
-    });
-    assert.equal(verify.status, 200);
 
     await markBiometricVerified('security-test@gmail.com');
   });

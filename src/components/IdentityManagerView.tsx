@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { ExternalLink, Fingerprint, Plus, Search, ShieldCheck, Trash2 } from 'lucide-react';
+import { Camera, ExternalLink, Fingerprint, Plus, Search, ShieldCheck, Trash2 } from 'lucide-react';
 import { apiRequest } from '../lib/api.ts';
 
 type AssetType = 'full_name' | 'email' | 'username' | 'phone' | 'domain' | 'social_profile' | 'other';
@@ -20,6 +20,7 @@ interface DiscoveryResult {
   created_at: string;
   identifier_type?: string | null;
   identifier_value?: string | null;
+  match_kind?: 'identifier' | 'selfie_full' | 'selfie_partial';
 }
 interface DiscoveryRun {
   id: number;
@@ -47,6 +48,8 @@ export const IdentityManagerView: React.FC = () => {
   const [value, setValue] = useState('');
   const [assetConsent, setAssetConsent] = useState(false);
   const [searchConsent, setSearchConsent] = useState(false);
+  const [selfieConsent, setSelfieConsent] = useState(false);
+  const [selfieSearchConfigured, setSelfieSearchConfigured] = useState(true);
   const [selectedIds, setSelectedIds] = useState<number[]>([]);
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState('');
@@ -56,11 +59,12 @@ export const IdentityManagerView: React.FC = () => {
     try {
       const [assetData, discoveryData] = await Promise.all([
         apiRequest<{ assets: IdentityAsset[] }>('/api/identity-assets'),
-        apiRequest<{ results: DiscoveryResult[]; runs: DiscoveryRun[] }>('/api/image-discovery/results'),
+        apiRequest<{ results: DiscoveryResult[]; runs: DiscoveryRun[]; selfieSearchConfigured?: boolean }>('/api/image-discovery/results'),
       ]);
       setAssets(assetData.assets);
       setResults(discoveryData.results);
       setRuns(discoveryData.runs);
+      setSelfieSearchConfigured(discoveryData.selfieSearchConfigured !== false);
       setSelectedIds((current) => current.filter((id) => assetData.assets.some((asset) => asset.id === id)));
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Could not load identity monitoring data.');
@@ -142,6 +146,29 @@ export const IdentityManagerView: React.FC = () => {
     }
   };
 
+  const runSelfieSearch = async () => {
+    setError('');
+    setMessage('');
+    if (!selfieConsent) {
+      setError('Confirm that your enrollment selfie may be sent to Google Cloud Vision for this search.');
+      return;
+    }
+    setBusy(true);
+    try {
+      const response = await apiRequest<{ resultCount: number; message: string }>('/api/image-discovery/selfie-search', {
+        method: 'POST',
+        body: JSON.stringify({ consent: true }),
+      });
+      setMessage(response.message);
+      setSelfieConsent(false);
+      await load();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Selfie search failed.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
   return (
     <div className="space-y-6">
       <section className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 space-y-3">
@@ -153,7 +180,7 @@ export const IdentityManagerView: React.FC = () => {
           </div>
         </div>
         <p className="text-xs leading-relaxed text-slate-600 dark:text-slate-300">
-          Identifiers saved here can be added to your existing authorized OSINT scan terms. Saving an identifier does not independently start a scan or prove ownership.
+          Details saved here are included in your scans. Saving one does not start a scan by itself.
         </p>
       </section>
 
@@ -229,6 +256,28 @@ export const IdentityManagerView: React.FC = () => {
       </section>
 
       <section className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 space-y-4">
+        <div className="flex items-center gap-2">
+          <Camera className="h-5 w-5 text-sky-700 dark:text-sky-400" />
+          <h3 className="text-sm font-semibold">Search the web for your selfie</h3>
+        </div>
+        <p className="text-xs leading-relaxed text-slate-600 dark:text-slate-300">
+          Sends your enrollment selfie to Google Cloud Vision, which looks for public pages showing exact or edited copies of that photo. It finds copies of this picture, not other photos of you, and it does not identify faces. Limited to 3 searches per day.
+        </p>
+        {!selfieSearchConfigured && (
+          <p className="rounded-lg border border-amber-200 bg-amber-50 p-3 text-xs text-amber-800 dark:border-amber-900 dark:bg-amber-950/40 dark:text-amber-300">
+            Selfie search is not configured on this server (GOOGLE_VISION_API_KEY).
+          </p>
+        )}
+        <label className="flex items-start gap-2 text-xs text-slate-600 dark:text-slate-300">
+          <input type="checkbox" checked={selfieConsent} onChange={(event) => setSelfieConsent(event.target.checked)} className="mt-0.5" />
+          I agree to send my enrollment selfie to Google Cloud Vision for this one search. Google processes it under its own terms; Privacy Monitor keeps only the links it returns.
+        </label>
+        <button type="button" onClick={() => void runSelfieSearch()} disabled={busy || !selfieConsent || !selfieSearchConfigured} className="inline-flex items-center gap-2 rounded-lg bg-[#15395A] px-4 py-2.5 text-xs font-medium text-white disabled:opacity-50">
+          <Camera className="h-3.5 w-3.5" /> {busy ? 'Searching…' : 'Search for my selfie'}
+        </button>
+      </section>
+
+      <section className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 space-y-4">
         <h3 className="text-sm font-semibold">Discovery results ({results.length})</h3>
         {!results.length ? (
           <p className="rounded-lg border border-dashed border-slate-200 p-6 text-center text-xs text-slate-500 dark:border-slate-800">No public image results recorded.</p>
@@ -242,7 +291,14 @@ export const IdentityManagerView: React.FC = () => {
                   <a href={result.source_url} target="_blank" rel="noopener noreferrer" className="inline-flex items-center gap-1 text-sky-700 underline dark:text-sky-400">Open source page <ExternalLink className="h-3 w-3" /></a>
                   <a href={result.image_url} target="_blank" rel="noopener noreferrer" className="inline-flex items-center gap-1 text-sky-700 underline dark:text-sky-400">Open image <ExternalLink className="h-3 w-3" /></a>
                 </div>
-                <p className="mt-2 text-[10px] text-slate-500">Found {result.created_at}</p>
+                <p className="mt-2 text-[10px] text-slate-500">
+                  Found {result.created_at}
+                  {result.match_kind === 'selfie_full'
+                    ? ' · exact copy of your enrollment selfie'
+                    : result.match_kind === 'selfie_partial'
+                      ? ' · edited or cropped copy of your enrollment selfie'
+                      : result.identifier_value ? ` · matched ${result.identifier_type}: ${result.identifier_value}` : ''}
+                </p>
               </article>
             ))}
           </div>

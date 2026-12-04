@@ -351,6 +351,12 @@ export async function runDueScheduledScansOnce(nowMs = Date.now()): Promise<{
         newFindings += res.newFindings;
       } catch (err) {
         errors++;
+        // Record the attempt so a failing scan waits for its next scheduled
+        // period instead of being retried on every one-minute tick.
+        db.prepare('UPDATE monitors SET last_scheduled_scan_at = ? WHERE user_id = ?').run(
+          utcNow(),
+          candidate.user_id
+        );
         db.prepare(
           `INSERT INTO scans (user_id, created_at, mode, status, findings_count, provider_summary, authorized_at)
            VALUES (?, ?, 'scheduled', ?, 0, '[]', ?)`

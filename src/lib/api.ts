@@ -75,7 +75,7 @@ export function fileToDataUrl(file: File): Promise<string> {
   });
 }
 
-export async function registerBrowserPasskey(_email: string, _name: string, label: string) {
+export async function registerBrowserPasskey(label: string, currentPassword: string) {
   if (!window.PublicKeyCredential || !navigator.credentials) {
     throw new Error('WebAuthn passkeys are not supported in this browser context.');
   }
@@ -83,7 +83,7 @@ export async function registerBrowserPasskey(_email: string, _name: string, labe
     '/api/auth/passkey/register/options',
     {
       method: 'POST',
-      body: JSON.stringify({}),
+      body: JSON.stringify({ currentPassword }),
     }
   );
 

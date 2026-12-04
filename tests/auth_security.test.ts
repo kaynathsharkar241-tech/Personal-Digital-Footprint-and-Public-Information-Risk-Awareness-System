@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { installEmailMock, getDeliveredOTP } from './emailMock.ts';
+import { installEmailMock, getDeliveredOTP, registerWithEmailCode } from './emailMock.ts';
 
 let restoreEmailMock: (() => void) | null = null;
 import fs from 'node:fs';
@@ -64,7 +64,8 @@ describe('Security, Authentication, Encryption & Consent Tests', () => {
     const csp = res.headers.get('content-security-policy') || '';
     assert.ok(csp.includes("default-src 'self'"));
     assert.ok(csp.includes("object-src 'none'"));
-    assert.ok(csp.includes('frame-ancestors'));
+    assert.ok(csp.includes("frame-ancestors 'self'"));
+    assert.ok(!csp.includes('google.com'), 'Only same-origin framing is allowed');
     const healthBody = await res.json();
     assert.deepEqual(
       healthBody,
@@ -73,20 +74,27 @@ describe('Security, Authentication, Encryption & Consent Tests', () => {
     );
   });
 
+  it('returns a JSON 404 for unknown API paths instead of the SPA page', async () => {
+    for (const method of ['GET', 'POST']) {
+      const res = await fetch(`${baseUrl}/api/does-not-exist`, { method });
+      assert.equal(res.status, 404);
+      assert.ok((res.headers.get('content-type') || '').includes('application/json'));
+      assert.deepEqual(await res.json(), { error: 'Not found.' });
+    }
+  });
+
   it('registers user, confirms email, checks resend cooldown, encrypts/decrypts selfie & evidence, and isolates users (IDOR)', async () => {
     const selfiePng = makeValidPngBuffer(20, 120, 180);
     const selfieDataUrl = `data:image/png;base64,${selfiePng.toString('base64')}`;
 
-    const regA = await apiFetch(baseUrl, '/api/auth/register', {
-      method: 'POST',
-      body: {
-        fullName: 'Alice Security',
-        email: 'alice@example.org',
-        password: 'StrongPassword#2026!',
-        biometricConsent: true,
-        aiBiometricConsent: false,
-        selfieDataUrl,
-      },
+    // With email configured, sign-up emails a code; the account exists only after confirming it.
+    const regA = await registerWithEmailCode(apiFetch, baseUrl, {
+      fullName: 'Alice Security',
+      email: 'alice@example.org',
+      password: 'StrongPassword#2026!',
+      biometricConsent: true,
+      aiBiometricConsent: false,
+      selfieDataUrl,
     });
     assert.equal(regA.status, 201);
     const tokenA = regA.data.token as string;
@@ -96,28 +104,12 @@ describe('Security, Authentication, Encryption & Consent Tests', () => {
     assert.equal(regA.data.previewVerificationToken, undefined);
     assert.equal(recoveryCodesA.length, 8);
     assert.equal(regA.data.user.aiBiometricConsent, false);
+    assert.equal(regA.data.user.emailVerified, true, 'confirming the sign-up code verifies the email');
 
-    // Resend immediately must trigger 60s cooldown (429)
-    const resendCooldown = await apiFetch(baseUrl, '/api/auth/verify-email/resend', {
+    // Reusing the same sign-up code must fail
+    const confirmReplay = await apiFetch(baseUrl, '/api/auth/register/confirm', {
       method: 'POST',
-      token: tokenA,
-    });
-    assert.equal(resendCooldown.status, 429);
-
-    // Confirm email with single-use token
-    const confirmOk = await apiFetch(baseUrl, '/api/auth/verify-email/confirm', {
-      method: 'POST',
-      token: tokenA,
-      body: { token: verifyTokenA },
-    });
-    assert.equal(confirmOk.status, 200);
-    assert.equal(confirmOk.data.user.emailVerified, true);
-
-    // Reusing the same email verification token must fail
-    const confirmReplay = await apiFetch(baseUrl, '/api/auth/verify-email/confirm', {
-      method: 'POST',
-      token: tokenA,
-      body: { token: verifyTokenA },
+      body: { email: 'alice@example.org', code: verifyTokenA },
     });
     assert.equal(confirmReplay.status, 400);
 
@@ -131,7 +123,7 @@ describe('Security, Authentication, Encryption & Consent Tests', () => {
     const pinSet = await apiFetch(baseUrl, '/api/auth/pin', {
       method: 'POST',
       token: tokenA,
-      body: { pin: '246810' },
+      body: { pin: '246810', currentPassword: 'StrongPassword#2026!' },
     });
     assert.equal(pinSet.status, 200);
 
@@ -224,15 +216,12 @@ describe('Security, Authentication, Encryption & Consent Tests', () => {
     assert.equal(Buffer.compare(evDown.data, evidenceBytes), 0);
 
     // Register User B and assert User B cannot access User A's selfie, photo, case, or evidence (IDOR defense)
-    const regB = await apiFetch(baseUrl, '/api/auth/register', {
-      method: 'POST',
-      body: {
-        fullName: 'Bob Attacker',
-        email: 'bob@example.org',
-        password: 'AnotherStrongPassword#2026!',
-        biometricConsent: true,
-        selfieDataUrl: makeValidPngDataUrl(99, 99, 99),
-      },
+    const regB = await registerWithEmailCode(apiFetch, baseUrl, {
+      fullName: 'Bob Attacker',
+      email: 'bob@example.org',
+      password: 'AnotherStrongPassword#2026!',
+      biometricConsent: true,
+      selfieDataUrl: makeValidPngDataUrl(99, 99, 99),
     });
     assert.equal(regB.status, 201);
     const tokenB = regB.data.token as string;

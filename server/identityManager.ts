@@ -25,7 +25,7 @@ export function normalizeIdentityAsset(
     throw new Error('Choose a supported identity identifier type.');
   }
 
-  const value = String(valueInput || '').trim().replace(/\s+/g, ' ');
+  let value = String(valueInput || '').trim().replace(/\s+/g, ' ');
   if (value.length < 2 || value.length > 200) {
     throw new Error('Identifier must contain between 2 and 200 characters.');
   }
@@ -41,6 +41,9 @@ export function normalizeIdentityAsset(
     if (!/^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/.test(domain)) {
       throw new Error('Enter a valid domain name.');
     }
+    // Store the bare hostname: domain lookups (certificates, DNS, RDAP)
+    // need "example.com", not "https://Example.com/".
+    value = domain;
   }
   if (type === 'social_profile' && !/^https:\/\/[^\s/]+\/.+/i.test(value)) {
     throw new Error('Enter a full HTTPS social-profile URL.');

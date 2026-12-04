@@ -29,28 +29,39 @@ interface BackupPayload {
   compressedDbB64: string;
 }
 
-const RESTORE_TABLES_IN_ORDER = [
-  'users',
-  'sessions',
-  'recovery_codes',
-  'passkeys',
-  'webauthn_challenges',
-  'email_tokens',
-  'identity_enrollments',
-  'monitoring_photos',
-  'liveness_sessions',
-  'local_camera_challenges',
-  'monitors',
-  'priority_weights',
-  'scans',
-  'findings',
-  'api_cache',
-  'provider_telemetry',
-  'answers',
-  'cases',
-  'evidence',
-  'notifications',
-] as const;
+// Every application table is backed up and restored, taken from the schema,
+// so tables added later are never silently left out. Short-lived security
+// state is cleared rather than restored.
+const TRANSIENT_TABLES = new Set(['auth_rate_limits', 'oauth_states', 'pending_registrations']);
+
+function listAppTables(database: DatabaseSync): string[] {
+  return (
+    database
+      .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name")
+      .all() as Array<{ name: string }>
+  ).map((t) => t.name);
+}
+
+function quoteIdent(name: string): string {
+  return `"${name.replace(/"/g, '""')}"`;
+}
+
+// scrypt cost for new backups (N = 2^17). Older backups record their own
+// parameters and stay readable. maxmem must cover 128 * N * r bytes.
+const KDF_PARAMS = { N: 131072, r: 8, p: 1, keyLen: 32 };
+const MAX_KDF_N = 1 << 20;
+
+function deriveBackupKey(passphrase: string, salt: Buffer, params: { N: number; r: number; p: number; keyLen: number }): Buffer {
+  if (!Number.isInteger(params.N) || params.N < 16384 || params.N > MAX_KDF_N || (params.N & (params.N - 1)) !== 0) {
+    throw new Error('Unsupported backup key-derivation parameters.');
+  }
+  return crypto.scryptSync(passphrase, salt, params.keyLen, {
+    N: params.N,
+    r: params.r,
+    p: params.p,
+    maxmem: 128 * params.N * params.r + 32 * 1024 * 1024,
+  });
+}
 
 export function assertValidBackupPassphrase(passphrase: string): void {
   if (typeof passphrase !== 'string' || passphrase.length < 12) {
@@ -87,12 +98,8 @@ export function createEncryptedBackup(passphrase: string): {
 
     const salt = crypto.randomBytes(16);
     const iv = crypto.randomBytes(12);
-    const kdfParams = { N: 16384, r: 8, p: 1, keyLen: 32 };
-    const key = crypto.scryptSync(passphrase, salt, kdfParams.keyLen, {
-      N: kdfParams.N,
-      r: kdfParams.r,
-      p: kdfParams.p,
-    });
+    const kdfParams = { ...KDF_PARAMS };
+    const key = deriveBackupKey(passphrase, salt, kdfParams);
 
     const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
     cipher.setAAD(Buffer.from(BACKUP_MAGIC, 'utf8'));
@@ -156,10 +163,11 @@ export function decryptAndValidateBackup(
   const authTag = Buffer.from(envelope.authTagB64, 'base64');
   const ciphertext = Buffer.from(envelope.ciphertextB64, 'base64');
 
-  const key = crypto.scryptSync(passphrase, salt, envelope.kdfParams.keyLen || 32, {
-    N: envelope.kdfParams.N || 16384,
-    r: envelope.kdfParams.r || 8,
-    p: envelope.kdfParams.p || 1,
+  const key = deriveBackupKey(passphrase, salt, {
+    N: envelope.kdfParams?.N || 16384,
+    r: envelope.kdfParams?.r || 8,
+    p: envelope.kdfParams?.p || 1,
+    keyLen: envelope.kdfParams?.keyLen || 32,
   });
 
   let plaintext: Buffer;
@@ -206,11 +214,10 @@ export function decryptAndValidateBackup(
           throw new Error(`Backup database is missing required table "${reqTable}".`);
         }
       }
-      for (const tbl of RESTORE_TABLES_IN_ORDER) {
-        if (existingTables.has(tbl)) {
-          const row = testDb.prepare(`SELECT COUNT(*) AS n FROM ${tbl}`).get() as { n: number };
-          tableCounts[tbl] = row.n;
-        }
+      for (const tbl of listAppTables(testDb)) {
+        if (TRANSIENT_TABLES.has(tbl)) continue;
+        const row = testDb.prepare(`SELECT COUNT(*) AS n FROM ${quoteIdent(tbl)}`).get() as { n: number };
+        tableCounts[tbl] = row.n;
       }
     } finally {
       testDb.close();
@@ -243,40 +250,37 @@ export function restoreEncryptedBackupLive(
     fs.writeFileSync(tmpDbPath, verified.dbBytes, { mode: 0o600 });
     const srcDb = new DatabaseSync(tmpDbPath, { readOnly: true });
     try {
-      const srcTables = new Set(
-        (
-          srcDb
-            .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
-            .all() as Array<{ name: string }>
-        ).map((t) => t.name)
-      );
+      const srcTables = new Set(listAppTables(srcDb));
+      const targetTables = listAppTables(db);
 
+      // Foreign keys are off while loading, so table order does not matter;
+      // foreign_key_check below validates the result before committing.
       db.exec('PRAGMA foreign_keys = OFF;');
       db.exec('BEGIN IMMEDIATE;');
       try {
-        for (const tbl of [...RESTORE_TABLES_IN_ORDER].reverse()) {
-          db.exec(`DELETE FROM ${tbl};`);
+        for (const tbl of targetTables) {
+          db.exec(`DELETE FROM ${quoteIdent(tbl)};`);
         }
 
-        for (const tbl of RESTORE_TABLES_IN_ORDER) {
-          if (!srcTables.has(tbl)) continue;
+        for (const tbl of targetTables) {
+          if (TRANSIENT_TABLES.has(tbl) || !srcTables.has(tbl)) continue;
           const targetCols = (
-            db.prepare(`PRAGMA table_info(${tbl})`).all() as Array<{ name: string }>
+            db.prepare(`PRAGMA table_info(${quoteIdent(tbl)})`).all() as Array<{ name: string }>
           ).map((c) => c.name);
           const sourceCols = new Set(
-            (srcDb.prepare(`PRAGMA table_info(${tbl})`).all() as Array<{ name: string }>).map(
+            (srcDb.prepare(`PRAGMA table_info(${quoteIdent(tbl)})`).all() as Array<{ name: string }>).map(
               (c) => c.name
             )
           );
           const commonCols = targetCols.filter((c) => sourceCols.has(c));
           if (commonCols.length === 0) continue;
 
-          const colList = commonCols.join(', ');
+          const colList = commonCols.map(quoteIdent).join(', ');
           const placeholders = commonCols.map(() => '?').join(', ');
-          const rows = srcDb.prepare(`SELECT ${colList} FROM ${tbl}`).all() as Array<
+          const rows = srcDb.prepare(`SELECT ${colList} FROM ${quoteIdent(tbl)}`).all() as Array<
             Record<string, unknown>
           >;
-          const insertStmt = db.prepare(`INSERT INTO ${tbl} (${colList}) VALUES (${placeholders})`);
+          const insertStmt = db.prepare(`INSERT INTO ${quoteIdent(tbl)} (${colList}) VALUES (${placeholders})`);
           for (const r of rows) {
             insertStmt.run(...commonCols.map((c) => r[c] as never));
           }
