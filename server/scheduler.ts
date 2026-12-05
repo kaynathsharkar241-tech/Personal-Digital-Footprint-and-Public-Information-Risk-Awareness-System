@@ -207,8 +207,13 @@ export async function executeScanForUser(
      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)`
   );
 
+  // A page already stored from an earlier scan (by any provider) is not added again.
+  const pageAlreadyStored = db.prepare('SELECT 1 FROM findings WHERE user_id = ? AND source = ? LIMIT 1');
   for (const f of scanOutcome.findings) {
-    const sig = sha256Hex(`${f.sourceName}|${f.category}|${f.sourceUrl}|${f.title}`);
+    if (f.dedupeKey && pageAlreadyStored.get(userId, f.sourceUrl)) continue;
+    const sig = f.dedupeKey
+      ? sha256Hex(`web|${f.dedupeKey}`)
+      : sha256Hex(`${f.sourceName}|${f.category}|${f.sourceUrl}|${f.title}`);
     // Unverified matches must not be treated as
     // confirmed personal privacy exposures.
     const isVerified = f.verificationStatus === 'Verified Match';

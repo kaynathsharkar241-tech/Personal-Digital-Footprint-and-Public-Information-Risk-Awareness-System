@@ -233,9 +233,9 @@ function createSerpProvider(config: SerpApiConfig): OsintProvider {
               sourceName: config.name,
               sourceUrl: hit.url,
               foundAt: retrievedAt,
-              evidence: hit.snippet || `${config.name} returned this Google result for the exact-phrase query ${query}.`,
+              evidence: hit.snippet || `${config.name} returned this result for the exact-phrase query ${query}.`,
               explanation:
-                `Detected identifiers: ${matched.join(', ')}. This Google result was returned by ${config.name}. ` +
+                `Detected identifiers: ${matched.join(', ')}. This result was returned by ${config.name}. ` +
                 'Mentioning a monitored identifier does not prove the page refers to you; open the source and verify it before confirming.',
               confidence: strong ? 0.7 : 0.45,
               severity: 0.4,
@@ -247,7 +247,7 @@ function createSerpProvider(config: SerpApiConfig): OsintProvider {
         }
         return finish(
           'ok',
-          `${config.name} returned ${findings.length} relevant Google result(s) across ${queries.length} query/queries.`,
+          `${config.name} returned ${findings.length} relevant result(s) across ${queries.length} query/queries.`,
           findings,
           cached
         );
@@ -419,12 +419,91 @@ export const zenserpProvider = createSerpProvider({
   },
 });
 
+// ---------------------------------------------------------------------------
+// Exa — POST https://api.exa.ai/search, header x-api-key
+// Body: { query, type: "auto", numResults, contents: { highlights } }
+// Response: results[] { title, url, publishedDate, author, highlights[], text }.
+// Exa's own index, strong at finding people, profiles and personal pages.
+// ---------------------------------------------------------------------------
+export const exaSearchProvider = createSerpProvider({
+  id: 'exa_search',
+  name: 'Exa Search',
+  description: 'Web search through Exa (its own index), using exact phrases from the authorized monitoring profile.',
+  freeTierLimit: 'Free monthly credit (about $10); check the Exa dashboard for the current allowance.',
+  keyEnvVar: 'EXA_API_KEY',
+  requiredEnv: ['EXA_API_KEY'],
+  minIntervalMs: 300,
+  buildRequest(query) {
+    return {
+      url: 'https://api.exa.ai/search',
+      init: {
+        method: 'POST',
+        headers: { 'x-api-key': env('EXA_API_KEY'), 'Content-Type': 'application/json', Accept: 'application/json' },
+        body: JSON.stringify({
+          query,
+          type: 'auto',
+          numResults: RESULTS_PER_QUERY,
+          contents: { highlights: { maxCharacters: 500 } },
+        }),
+      },
+    };
+  },
+  parse(payload) {
+    const p = (payload ?? {}) as Record<string, unknown>;
+    const items = asArray(p.results).map((r) => ({
+      ...r,
+      snippet: Array.isArray(r.highlights)
+        ? (r.highlights as unknown[]).filter((h) => typeof h === 'string').join(' … ')
+        : r.text,
+    }));
+    return toHits(items, ['url'], ['snippet', 'text', 'summary']);
+  },
+});
+
+// ---------------------------------------------------------------------------
+// Linkup — POST https://api.linkup.so/v1/search, Authorization: Bearer
+// Body: { q, depth: "standard", outputType: "searchResults", maxResults }
+// Response: results[] { type: "text" | "image", name, url, content }.
+// ---------------------------------------------------------------------------
+export const linkupSearchProvider = createSerpProvider({
+  id: 'linkup_search',
+  name: 'Linkup Search',
+  description: 'Web search through Linkup, using exact phrases from the authorized monitoring profile.',
+  freeTierLimit: 'Free monthly credit (topped up each month); check the Linkup dashboard for the current allowance.',
+  keyEnvVar: 'LINKUP_API_KEY',
+  requiredEnv: ['LINKUP_API_KEY'],
+  minIntervalMs: 300,
+  buildRequest(query) {
+    return {
+      url: 'https://api.linkup.so/v1/search',
+      init: {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${env('LINKUP_API_KEY')}`,
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+        },
+        body: JSON.stringify({ q: query, depth: 'standard', outputType: 'searchResults', maxResults: RESULTS_PER_QUERY }),
+      },
+    };
+  },
+  parse(payload) {
+    const p = (payload ?? {}) as Record<string, unknown>;
+    const items = asArray(p.results)
+      .filter((r) => r.type === undefined || r.type === 'text')
+      .map((r) => ({ ...r, title: r.name }));
+    return toHits(items, ['url'], ['content']);
+  },
+});
+
 export const SERP_PROVIDERS: OsintProvider[] = [
   brightDataSerpProvider,
   decodoSerpProvider,
   serperProvider,
   serpApiProvider,
   zenserpProvider,
+  exaSearchProvider,
+  linkupSearchProvider,
 ];
 
 export const SERP_PROVIDER_IDS = new Set(SERP_PROVIDERS.map((p) => p.id));

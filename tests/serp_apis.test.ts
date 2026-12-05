@@ -15,6 +15,8 @@ const ENV_NAMES = [
   'SERPER_API_KEY',
   'SERPAPI_API_KEY',
   'ZENSERP_API_KEY',
+  'EXA_API_KEY',
+  'LINKUP_API_KEY',
 ] as const;
 const savedEnv: Record<string, string | undefined> = {};
 const realFetch = globalThis.fetch;
@@ -71,7 +73,7 @@ function sampleOrganic(name: string, username: string) {
   ];
 }
 
-describe('Google-results search providers (Bright Data, Decodo, Serper, SerpApi, Zenserp)', () => {
+describe('Web search providers (Bright Data, Decodo, Serper, SerpApi, Zenserp, Exa, Linkup)', () => {
   before(async () => {
     for (const name of ENV_NAMES) savedEnv[name] = process.env[name];
     const { DB_PATH } = await import('../server/db.ts');
@@ -198,6 +200,37 @@ describe('Google-results search providers (Bright Data, Decodo, Serper, SerpApi,
         assert.equal(url.searchParams.get('apikey'), null, 'key is sent as a header, not in the URL');
       },
     },
+    {
+      provider: () => serp.exaSearchProvider,
+      env: { EXA_API_KEY: 'exa-SECRET' },
+      host: 'api.exa.ai',
+      wrap: (o) => ({ results: o.map((r) => ({ title: r.title, url: r.url, highlights: [r.snippet] })) }),
+      checkRequest(req, query) {
+        assert.equal(req.method, 'POST');
+        assert.equal(req.url, 'https://api.exa.ai/search');
+        assert.equal(req.headers['x-api-key'], 'exa-SECRET');
+        assert.equal((req.body as { query: string }).query, query);
+      },
+    },
+    {
+      provider: () => serp.linkupSearchProvider,
+      env: { LINKUP_API_KEY: 'linkup-SECRET' },
+      host: 'api.linkup.so',
+      wrap: (o) => ({
+        results: [
+          ...o.map((r) => ({ type: 'text', name: r.title, url: r.url, content: r.snippet })),
+          { type: 'image', name: 'image only', url: 'https://img.example/x.jpg' },
+        ],
+      }),
+      checkRequest(req, query) {
+        assert.equal(req.method, 'POST');
+        assert.equal(req.url, 'https://api.linkup.so/v1/search');
+        assert.equal(req.headers.authorization, 'Bearer linkup-SECRET');
+        const body = req.body as { q: string; outputType: string };
+        assert.equal(body.q, query);
+        assert.equal(body.outputType, 'searchResults');
+      },
+    },
   ];
 
   for (const c of cases) {
@@ -292,7 +325,7 @@ describe('Google-results search providers (Bright Data, Decodo, Serper, SerpApi,
   it('is registered in the scanner, and a page found by several providers is recorded once', async () => {
     const { OSINT_PROVIDERS, runOsintScan } = await import('../server/providers/registry.ts');
     const ids = OSINT_PROVIDERS.map((p) => p.id);
-    for (const id of ['brightdata_serp', 'decodo_serp', 'serper', 'serpapi', 'zenserp']) {
+    for (const id of ['brightdata_serp', 'decodo_serp', 'serper', 'serpapi', 'zenserp', 'exa_search', 'linkup_search']) {
       assert.ok(ids.includes(id), `${id} is registered`);
     }
 

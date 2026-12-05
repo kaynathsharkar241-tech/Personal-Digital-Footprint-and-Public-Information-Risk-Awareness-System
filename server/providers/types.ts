@@ -34,6 +34,8 @@ export interface NormalizedFinding {
   recencyScore: number;
   risk: RiskSeverity;
   verificationStatus: VerificationStatus;
+  /** Canonical page address, set for web-page findings so the same page is stored once. */
+  dedupeKey?: string;
 }
 
 export type ProviderStatus =

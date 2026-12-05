@@ -18,7 +18,8 @@ import { tavilySearchProvider } from './tavily.ts';
 import { xposedOrNotProvider } from './xposedornot.ts';
 import { googleCustomSearchProvider } from './googleCustomSearch.ts';
 import { socialPlatformSearchProvider } from './socialPlatforms.ts';
-import { SERP_PROVIDERS, SERP_PROVIDER_IDS, canonicalUrl } from './serpApis.ts';
+import { SERP_PROVIDERS } from './serpApis.ts';
+import { dedupeFindings, type ProviderFindings } from './dedupe.ts';
 
 export const OSINT_PROVIDERS: OsintProvider[] = [
   tavilySearchProvider,
@@ -139,10 +140,9 @@ export async function runOsintScan(ctx: ScanContext): Promise<{
 }> {
   const settled = await Promise.allSettled(OSINT_PROVIDERS.map((provider) => provider.run(ctx)));
   const providerResults: ProviderResult[] = [];
-  const findings: NormalizedFinding[] = [];
-  // Several Google-results providers can return the same page. Keep the first
-  // copy so one page is recorded once, not once per provider.
-  const serpUrlsSeen = new Set<string>();
+  // Findings are collected per provider, then merged so a page or news story
+  // returned by several providers is recorded once (see dedupe.ts).
+  const groups: ProviderFindings[] = [];
 
   for (let i = 0; i < settled.length; i++) {
     const p = OSINT_PROVIDERS[i];
@@ -157,14 +157,7 @@ export async function runOsintScan(ctx: ScanContext): Promise<{
       ]);
 
       if (!contextualProviders.has(p.id)) {
-        for (const finding of res.value.findings) {
-          if (SERP_PROVIDER_IDS.has(p.id)) {
-            const key = canonicalUrl(finding.sourceUrl);
-            if (serpUrlsSeen.has(key)) continue;
-            serpUrlsSeen.add(key);
-          }
-          findings.push(finding);
-        }
+        groups.push({ providerId: p.id, providerName: p.name, findings: res.value.findings });
       }
     } else {
       providerResults.push({
@@ -182,6 +175,8 @@ export async function runOsintScan(ctx: ScanContext): Promise<{
       });
     }
   }
+
+  const findings: NormalizedFinding[] = dedupeFindings(groups);
 
   const failedOrUnavailableProviders = providerResults
     .filter((r) => r.status === 'error' || r.status === 'rate_limited' || r.status === 'unavailable')
