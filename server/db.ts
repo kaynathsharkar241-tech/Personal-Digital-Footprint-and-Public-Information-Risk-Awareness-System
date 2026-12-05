@@ -1,15 +1,7 @@
-import fs from 'node:fs';
-import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { DB_PATH } from './dbPath.ts';
 
-const INSTANCE_DIR = process.env.PRIVACY_INSTANCE_DIR
-  ? path.resolve(process.env.PRIVACY_INSTANCE_DIR)
-  : path.resolve(process.cwd(), 'instance');
-fs.mkdirSync(INSTANCE_DIR, { recursive: true });
-
-export const DB_PATH = process.env.PRIVACY_DB_PATH
-  ? path.resolve(process.env.PRIVACY_DB_PATH)
-  : path.join(INSTANCE_DIR, 'privacy.sqlite3');
+export { DB_PATH };
 
 export const db = new DatabaseSync(DB_PATH);
 
