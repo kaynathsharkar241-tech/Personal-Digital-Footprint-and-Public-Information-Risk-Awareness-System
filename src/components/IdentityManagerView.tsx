@@ -150,7 +150,7 @@ export const IdentityManagerView: React.FC = () => {
     setError('');
     setMessage('');
     if (!selfieConsent) {
-      setError('Confirm that your enrollment selfie may be sent to Google Cloud Vision for this search.');
+      setError('Confirm that your enrollment selfie may be sent to SerpApi (Google Lens) for this search.');
       return;
     }
     setBusy(true);
@@ -261,16 +261,16 @@ export const IdentityManagerView: React.FC = () => {
           <h3 className="text-sm font-semibold">Search the web for your selfie</h3>
         </div>
         <p className="text-xs leading-relaxed text-slate-600 dark:text-slate-300">
-          Sends your enrollment selfie to Google Cloud Vision, which looks for public pages showing exact or edited copies of that photo. It finds copies of this picture, not other photos of you, and it does not identify faces. Limited to 3 searches per day.
+          Sends your enrollment selfie to SerpApi, which runs a Google Lens search for public pages showing copies of that photo. It finds copies of this picture, not other photos of you, and it does not identify faces. Limited to 3 searches per day.
         </p>
         {!selfieSearchConfigured && (
           <p className="rounded-lg border border-amber-200 bg-amber-50 p-3 text-xs text-amber-800 dark:border-amber-900 dark:bg-amber-950/40 dark:text-amber-300">
-            Selfie search is not configured on this server (GOOGLE_VISION_API_KEY).
+            Selfie search is not configured on this server (SERPAPI_API_KEY).
           </p>
         )}
         <label className="flex items-start gap-2 text-xs text-slate-600 dark:text-slate-300">
           <input type="checkbox" checked={selfieConsent} onChange={(event) => setSelfieConsent(event.target.checked)} className="mt-0.5" />
-          I agree to send my enrollment selfie to Google Cloud Vision for this one search. Google processes it under its own terms; Privacy Monitor keeps only the links it returns.
+          I agree to send my enrollment selfie to SerpApi for this one Google Lens search. SerpApi keeps uploaded images for up to 30 days and processes them under its own terms; Privacy Monitor keeps only the links it returns.
         </label>
         <button type="button" onClick={() => void runSelfieSearch()} disabled={busy || !selfieConsent || !selfieSearchConfigured} className="inline-flex items-center gap-2 rounded-lg bg-[#15395A] px-4 py-2.5 text-xs font-medium text-white disabled:opacity-50">
           <Camera className="h-3.5 w-3.5" /> {busy ? 'Searching…' : 'Search for my selfie'}

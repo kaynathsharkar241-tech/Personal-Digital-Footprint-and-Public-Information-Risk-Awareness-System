@@ -1,6 +1,7 @@
 import { validateEnrollmentSelfie } from './enrollmentValidation.ts';
 import { evaluateBiometricVerification } from './biometricDecision.ts';
 import { isFaceWebSearchConfigured, runFaceWebSearch } from './faceWebSearch.ts';
+import { LensKeyError, LensQuotaError, isSelfieLensSearchConfigured, searchSelfieWithLens } from './selfieLensSearch.ts';
 import { compareEnrolledFace, compareEnrolledFaceSequence } from './faceMatcher.ts';
 import crypto from 'node:crypto';
 import { inspectFace, assessMovement } from './faceEngine.ts';
@@ -2293,7 +2294,7 @@ try {
     res.json({
       results,
       runs,
-      selfieSearchConfigured: Boolean((process.env.GOOGLE_VISION_API_KEY || process.env.GOOGLE_API_KEY)?.trim()),
+      selfieSearchConfigured: isSelfieLensSearchConfigured(),
     });
   });
 
@@ -2446,28 +2447,27 @@ try {
     }
   });
 
-  // Reverse image search of the enrollment selfie with Google Cloud Vision
-  // web detection: finds public pages that show exact or edited copies of
-  // that photo. Visually similar images (often other people) are not stored.
+  // Reverse image search of the enrollment selfie with SerpApi's Google Lens
+  // API (exact matches): finds public pages that show copies of that photo.
+  // Visually similar images (often other people) are not requested or stored.
   app.post('/api/image-discovery/selfie-search', requireAuth, async (req: AuthedRequest, res) => {
     if (req.body?.consent !== true) {
-      res.status(400).json({ error: 'Confirm that your enrollment selfie may be sent to Google Cloud Vision for this search.' });
+      res.status(400).json({ error: 'Confirm that your enrollment selfie may be sent to SerpApi (Google Lens) for this search.' });
       return;
     }
     const enrollment = db.prepare(
-      `SELECT u.email_verified_at, e.status AS selfie_status, e.encrypted_selfie, e.iv, e.auth_tag
+      `SELECT u.email_verified_at, e.status AS selfie_status, e.encrypted_selfie, e.iv, e.auth_tag, e.mime
        FROM users u LEFT JOIN identity_enrollments e ON e.user_id = u.id
        WHERE u.id = ?`
     ).get(req.userId!) as
-      | { email_verified_at: string | null; selfie_status: string | null; encrypted_selfie: Uint8Array | null; iv: Uint8Array | null; auth_tag: Uint8Array | null }
+      | { email_verified_at: string | null; selfie_status: string | null; encrypted_selfie: Uint8Array | null; iv: Uint8Array | null; auth_tag: Uint8Array | null; mime: string | null }
       | undefined;
     if (!enrollment?.email_verified_at || enrollment.selfie_status !== 'biometric_verified' || !enrollment.encrypted_selfie) {
       res.status(403).json({ error: 'Verify your email and complete local biometric enrollment before searching for your selfie.' });
       return;
     }
-    const apiKey = (process.env.GOOGLE_VISION_API_KEY || process.env.GOOGLE_API_KEY)?.trim();
-    if (!apiKey) {
-      res.status(503).json({ error: 'Selfie search is not configured (GOOGLE_VISION_API_KEY). No search was performed.' });
+    if (!isSelfieLensSearchConfigured()) {
+      res.status(503).json({ error: 'Selfie search is not configured (SERPAPI_API_KEY). No search was performed.' });
       return;
     }
     const rate = checkAndConsumeRateLimit({
@@ -2486,95 +2486,49 @@ try {
     const query = 'Enrollment selfie (reverse image search)';
     const recordRun = (status: 'completed' | 'unavailable', count: number, message: string) => Number(db.prepare(
       `INSERT INTO image_discovery_runs (user_id, provider, query, status, result_count, message, created_at)
-       VALUES (?, 'google_cloud_vision_web', ?, ?, ?, ?, ?)`
+       VALUES (?, 'serpapi_google_lens', ?, ?, ?, ?, ?)`
     ).run(req.userId!, query, status, count, message, utcNow()).lastInsertRowid);
 
+    let selfie: Buffer | null = null;
     try {
-      const selfie = decryptBuffer(enrollment.encrypted_selfie, enrollment.iv!, enrollment.auth_tag!);
-      const response = await fetch('https://vision.googleapis.com/v1/images:annotate', {
-        method: 'POST',
-        // The key goes in a header, never in a URL that could be logged.
-        headers: { 'Content-Type': 'application/json', 'X-Goog-Api-Key': apiKey },
-        signal: AbortSignal.timeout(20000),
-        body: JSON.stringify({
-          requests: [{ image: { content: selfie.toString('base64') }, features: [{ type: 'WEB_DETECTION', maxResults: 30 }] }],
-        }),
-      });
-      const payload = await response.json().catch(() => ({})) as {
-        responses?: Array<{
-          error?: { message?: string };
-          webDetection?: {
-            fullMatchingImages?: Array<{ url?: string }>;
-            partialMatchingImages?: Array<{ url?: string }>;
-            pagesWithMatchingImages?: Array<{
-              url?: string;
-              pageTitle?: string;
-              fullMatchingImages?: Array<{ url?: string }>;
-              partialMatchingImages?: Array<{ url?: string }>;
-            }>;
-          };
-        }>;
-      };
-      const first = payload.responses?.[0];
-      if (!response.ok || first?.error) {
-        const quota = response.status === 429 || response.status === 403;
-        console.warn('[selfie-search] Google Cloud Vision error', response.status, first?.error?.message || '');
-        recordRun('unavailable', 0, `Google Cloud Vision returned HTTP ${response.status}.`);
-        res.status(quota ? 503 : 502).json({
-          error: quota
-            ? 'Google Cloud Vision quota or access limit reached. Check that the Vision API is enabled for this key.'
-            : 'Google Cloud Vision could not complete this search. Please try again later.',
-          providerStatus: quota ? 'rate_limited' : 'error',
-        });
-        return;
-      }
-
-      const web = first?.webDetection || {};
-      const isHttps = (u: unknown): u is string => typeof u === 'string' && /^https:\/\//i.test(u) && u.length <= 2000;
-      const stripTags = (t: string) => t.replace(/<[^>]*>/g, '').replace(/&amp;/g, '&').replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&lt;/g, '<').replace(/&gt;/g, '>').trim();
-      const rows: Array<{ imageUrl: string; sourceUrl: string; title: string; kind: 'selfie_full' | 'selfie_partial' }> = [];
-      const pageImages = new Set<string>();
-      for (const page of web.pagesWithMatchingImages || []) {
-        if (!isHttps(page.url)) continue;
-        const full = (page.fullMatchingImages || []).find((i) => isHttps(i.url))?.url;
-        const partial = (page.partialMatchingImages || []).find((i) => isHttps(i.url))?.url;
-        const imageUrl = full || partial;
-        if (!imageUrl) continue;
-        pageImages.add(imageUrl);
-        rows.push({ imageUrl, sourceUrl: page.url, title: stripTags(page.pageTitle || ''), kind: full ? 'selfie_full' : 'selfie_partial' });
-      }
-      // Copies Google found without a page: the image itself is the source.
-      for (const [list, kind] of [[web.fullMatchingImages, 'selfie_full'], [web.partialMatchingImages, 'selfie_partial']] as const) {
-        for (const img of list || []) {
-          if (!isHttps(img.url) || pageImages.has(img.url)) continue;
-          rows.push({ imageUrl: img.url, sourceUrl: img.url, title: '', kind });
-        }
-      }
+      selfie = decryptBuffer(enrollment.encrypted_selfie, enrollment.iv!, enrollment.auth_tag!);
+      const matches = await searchSelfieWithLens(selfie, enrollment.mime || 'image/jpeg');
 
       const runId = recordRun('completed', 0, '');
       const insert = db.prepare(
         `INSERT OR IGNORE INTO image_discovery_results
          (user_id, run_id, asset_id, image_url, source_url, title, snippet, thumbnail_url, created_at, match_kind)
-         VALUES (?, ?, NULL, ?, ?, ?, ?, '', ?, ?)`
+         VALUES (?, ?, NULL, ?, ?, ?, ?, '', ?, 'selfie_full')`
       );
       const now = utcNow();
       let count = 0;
-      for (const row of rows.slice(0, 40)) {
-        const snippet = row.kind === 'selfie_full'
-          ? 'Google found an exact copy of your enrollment selfie here.'
-          : 'Google found a cropped or edited copy of your enrollment selfie here.';
-        count += Number(insert.run(req.userId!, runId, row.imageUrl, row.sourceUrl, row.title.slice(0, 220), snippet, now, row.kind).changes);
+      for (const m of matches.slice(0, 40)) {
+        const snippet = `Google Lens found a copy of your enrollment selfie here${m.source ? ` (${m.source})` : ''}.`;
+        count += Number(insert.run(req.userId!, runId, m.imageUrl, m.sourceUrl, m.title, snippet, now).changes);
       }
       const message = count
-        ? `Google Cloud Vision found ${count} new public page(s) or image(s) showing copies of your enrollment selfie. Review each one: a match is not proof of misuse.`
-        : 'Google Cloud Vision found no new public copies of your enrollment selfie.';
+        ? `Google Lens found ${count} new public page(s) showing copies of your enrollment selfie. Review each one: a match is not proof of misuse.`
+        : 'Google Lens found no new public copies of your enrollment selfie.';
       db.prepare('UPDATE image_discovery_runs SET result_count = ?, message = ? WHERE id = ? AND user_id = ?')
         .run(count, message, runId, req.userId!);
-      res.json({ ok: true, runId, resultCount: count, message, provider: 'Google Cloud Vision web detection' });
+      res.json({ ok: true, runId, resultCount: count, message, provider: 'SerpApi Google Lens' });
     } catch (error) {
+      if (error instanceof LensQuotaError || error instanceof LensKeyError) {
+        console.warn('[selfie-search]', error.message);
+        recordRun('unavailable', 0, error instanceof LensQuotaError ? 'SerpApi quota or rate limit reached.' : 'SerpApi rejected the API key.');
+        res.status(503).json({
+          error: error instanceof LensQuotaError
+            ? 'SerpApi search quota or rate limit reached. Try again later.'
+            : 'SerpApi rejected the API key. Check SERPAPI_API_KEY on the server.',
+          providerStatus: error instanceof LensQuotaError ? 'rate_limited' : 'error',
+        });
+        return;
+      }
       console.warn('[selfie-search] failed', error instanceof Error ? error.message : error);
       recordRun('unavailable', 0, 'Network or processing failure.');
       res.status(502).json({ error: 'Selfie search could not be completed. Please try again later.', providerStatus: 'error' });
+    } finally {
+      selfie?.fill(0);
     }
   });
 
