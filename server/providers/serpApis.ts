@@ -506,4 +506,3 @@ export const SERP_PROVIDERS: OsintProvider[] = [
   linkupSearchProvider,
 ];
 
-export const SERP_PROVIDER_IDS = new Set(SERP_PROVIDERS.map((p) => p.id));

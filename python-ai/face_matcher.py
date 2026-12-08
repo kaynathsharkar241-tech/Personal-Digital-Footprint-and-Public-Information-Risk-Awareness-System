@@ -127,6 +127,88 @@ def compare_face_sequence(enrolled_image, camera_images):
         }
 
 
+# Photo vault pictures are ordinary photos: the face can be small or share the
+# frame with other people. Every face of at least this size is compared and
+# the closest one decides the result. Identity verification itself (selfie
+# and liveness) keeps the strict one-face, 100 px rule above.
+VAULT_MIN_FACE_PX = 40
+
+
+def all_face_features(image, recognizer, min_px=VAULT_MIN_FACE_PX):
+    """SFace features for every detected face of at least min_px pixels."""
+    height, width = image.shape[:2]
+    detector.setInputSize((width, height))
+    _, faces = detector.detect(image)
+    if faces is None:
+        return []
+    features = []
+    for face in faces:
+        if min(float(face[2]), float(face[3])) < min_px:
+            continue
+        aligned = recognizer.alignCrop(image, face)
+        if aligned is None or aligned.size == 0:
+            continue
+        feature = recognizer.feature(aligned)
+        if feature is not None and np.isfinite(feature).all():
+            features.append(feature)
+    return features
+
+
+def _cosine(recognizer, a, b):
+    score = float(recognizer.match(a, b, cv2.FaceRecognizerSF_FR_COSINE))
+    if not np.isfinite(score):
+        return None
+    return max(-1.0, min(1.0, score))
+
+
+def best_matching_feature(enrolled_feature, features, recognizer):
+    """Return (feature, similarity) of the face closest to the enrolled face."""
+    best = (None, None)
+    for feature in features:
+        score = _cosine(recognizer, enrolled_feature, feature)
+        if score is not None and (best[1] is None or score > best[1]):
+            best = (feature, score)
+    return best
+
+
+def compare_vault_photo(enrolled_image, photo_image):
+    """Is the account owner's face anywhere in this vault photo?"""
+    stage = "decode_enrollment"
+    try:
+        enrolled = decode_image(enrolled_image)
+        stage = "load_sface"
+        recognizer = cv2.FaceRecognizerSF.create(RECOGNITION_MODEL, "")
+        stage = "extract_enrollment_features"
+        enrolled_feature = _extract_feature(enrolled, "enrollment image", recognizer)
+        stage = "decode_photo"
+        photo = decode_image(photo_image)
+        stage = "extract_photo_faces"
+        features = all_face_features(photo, recognizer)
+        if not features:
+            return {
+                "status": "inconclusive",
+                "message": "No face was found in this photo. Use a photo where your face is visible.",
+                "reasonCode": "no_face_found",
+            }
+        stage = "compare_photo_faces"
+        _, best = best_matching_feature(enrolled_feature, features, recognizer)
+        if best is None:
+            raise ValueError("no valid similarity")
+        return {
+            "status": "compared",
+            "cosineSimilarity": round(best, 6),
+            "faceCount": len(features),
+            "method": "opencv_sface",
+        }
+    except Exception as exc:
+        _log_failure(stage, exc)
+        return {
+            "status": "inconclusive",
+            "message": "Facial comparison could not be completed.",
+            "reasonCode": "face_comparison_inconclusive",
+        }
+
+
 def compare_faces(enrolled_image, camera_image):
     """Backward-compatible single-frame comparison API."""
     return compare_face_sequence(enrolled_image, [camera_image])

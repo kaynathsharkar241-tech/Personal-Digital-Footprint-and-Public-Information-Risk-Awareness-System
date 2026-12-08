@@ -164,14 +164,3 @@ export interface PhotoFaceMatch {
   found_at: string;
 }
 
-export interface StudioImageItem {
-  id: number;
-  prompt: string;
-  mode: 'create' | 'edit';
-  model: string;
-  aspect_ratio: string;
-  image_size: string;
-  mime: string;
-  assistant_note: string;
-  created_at: string;
-}

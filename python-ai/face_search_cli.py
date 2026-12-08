@@ -3,8 +3,10 @@
 Reads one JSON request from stdin:
   {"reference": "<base64 image>", "candidates": [{"id": "c1", "image": "<base64>"}, ...]}
 
-The reference is a vault photo already verified as the account owner's face, so
-it must contain exactly one face. Candidate images come from public web image
+The reference is a vault photo already verified as the account owner's face.
+It may show several people: when the enrolled selfie is supplied ("enrolled"),
+the face in the vault photo closest to it is used; otherwise the photo must
+contain exactly one face. Candidate images come from public web image
 search and may contain zero, one or many faces; each face is compared and the
 best cosine similarity is reported. Everything runs locally with the same
 YuNet detector and SFace model used for identity verification. No image or
@@ -20,7 +22,7 @@ import cv2
 import numpy as np
 
 from face_engine import decode_image, detector
-from face_matcher import RECOGNITION_MODEL, _extract_feature
+from face_matcher import RECOGNITION_MODEL, _extract_feature, all_face_features, best_matching_feature
 
 MAX_INPUT = 30_000_000
 MAX_CANDIDATES = 12
@@ -62,7 +64,16 @@ def search(payload):
 
     recognizer = cv2.FaceRecognizerSF.create(RECOGNITION_MODEL, "")
     reference = decode_image(reference_b64)
-    reference_feature = _extract_feature(reference, "reference photo", recognizer)
+    enrolled_b64 = payload.get("enrolled")
+    if isinstance(enrolled_b64, str) and enrolled_b64:
+        enrolled_feature = _extract_feature(decode_image(enrolled_b64), "enrollment image", recognizer)
+        reference_feature, _ = best_matching_feature(
+            enrolled_feature, all_face_features(reference, recognizer), recognizer
+        )
+        if reference_feature is None:
+            raise ValueError("no usable face in the reference photo")
+    else:
+        reference_feature = _extract_feature(reference, "reference photo", recognizer)
 
     results = []
     for index, item in enumerate(candidates):

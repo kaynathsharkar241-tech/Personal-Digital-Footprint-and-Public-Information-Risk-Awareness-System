@@ -2,7 +2,7 @@ import { validateEnrollmentSelfie } from './enrollmentValidation.ts';
 import { evaluateBiometricVerification } from './biometricDecision.ts';
 import { isFaceWebSearchConfigured, runFaceWebSearch } from './faceWebSearch.ts';
 import { LensKeyError, LensQuotaError, isSelfieLensSearchConfigured, searchSelfieWithLens } from './selfieLensSearch.ts';
-import { compareEnrolledFace, compareEnrolledFaceSequence } from './faceMatcher.ts';
+import { compareEnrolledFaceSequence, compareVaultPhoto } from './faceMatcher.ts';
 import crypto from 'node:crypto';
 import { inspectFace, assessMovement } from './faceEngine.ts';
 import {
@@ -298,17 +298,13 @@ type LocalPhotoMatch = {
   matchReason: string;
 };
 
-// Automatic, fully local photo verification: YuNet face quality check plus an
-// SFace comparison against the biometrically verified enrollment selfie.
+// Automatic, fully local photo verification: YuNet finds every face in the
+// photo and the closest one gets an SFace comparison against the biometrically verified enrollment selfie.
 // No human review and no third party are involved.
 async function localPhotoMatch(
   enrolled: { encrypted_selfie: Uint8Array; iv: Uint8Array; auth_tag: Uint8Array },
   image: Buffer
 ): Promise<LocalPhotoMatch> {
-  const inspection = await inspectFace(image);
-  if (inspection.status !== 'passed') {
-    return { matchResult: 'inconclusive', matchReason: inspection.reason };
-  }
   const configured = process.env.SFACE_COSINE_THRESHOLD?.trim();
   const threshold = configured ? Number(configured) : NaN;
   if (!Number.isFinite(threshold) || threshold <= 0 || threshold >= 1) {
@@ -317,7 +313,7 @@ async function localPhotoMatch(
   let reference: Buffer | null = null;
   try {
     reference = decryptBuffer(enrolled.encrypted_selfie, enrolled.iv, enrolled.auth_tag);
-    const comparison = await compareEnrolledFace(reference.toString('base64'), image.toString('base64'));
+    const comparison = await compareVaultPhoto(reference.toString('base64'), image.toString('base64'));
     if (comparison.status !== 'compared') {
       return { matchResult: 'inconclusive', matchReason: comparison.message };
     }

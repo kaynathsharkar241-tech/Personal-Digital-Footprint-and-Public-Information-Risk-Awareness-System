@@ -224,7 +224,7 @@ describe('OSINT Provider Coverage, Scheduled Worker & Live Free API Tests', () =
       false,
       'Monitoring setup API must not expose provider catalog or key status'
     );
-    for (const id of ['github', 'gravatar', 'stopforumspam', 'rdap_dns', 'nvd_cve', 'cisa_kev', 'hn_algolia', 'wikipedia']) {
+    for (const id of ['github', 'gravatar', 'stopforumspam', 'rdap_dns', 'hn_algolia', 'wikipedia']) {
       assert.equal(statusMap.get(id)?.status, 'ok', `Expected live free provider ${id} to return status=ok, got ${JSON.stringify(statusMap.get(id))}`);
     }
     console.log('LIVE_PROVIDER_EVIDENCE:', JSON.stringify(Object.fromEntries(statusMap)));

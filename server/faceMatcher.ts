@@ -220,3 +220,18 @@ export function compareEnrolledFaceSequence(
 
   return runFaceMatcher({ enrolled, cameras }) as Promise<FaceSequenceMatchResult>;
 }
+
+/**
+ * Photo vault check: is the enrolled face anywhere in this photo? Unlike the
+ * selfie and liveness checks, the photo may show several people and the face
+ * may be small; the closest face decides the score.
+ */
+export function compareVaultPhoto(enrolled: string, photo: string): Promise<FaceMatchResult> {
+  if (!isValidImagePayload(enrolled) || !isValidImagePayload(photo)) {
+    return Promise.resolve({
+      status: 'inconclusive',
+      message: 'Invalid image input for facial comparison.',
+    });
+  }
+  return runFaceMatcher({ mode: 'vault', enrolled, photo }) as Promise<FaceMatchResult>;
+}

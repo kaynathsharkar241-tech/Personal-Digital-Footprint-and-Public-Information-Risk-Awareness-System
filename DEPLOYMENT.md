@@ -61,16 +61,14 @@ npm run package:prod
 
 | Variable | Cost | Effect When Set / Unset |
 | --- | --- | --- |
-| `GEMINI_API_KEY` | Free tier / AI Studio key | Enables advisory plain-language explanations, takedown drafting, Image Studio, and opt-in 1:1 visual screening. All core scanning, vault encryption, and reporting continue if unset. |
+| `GEMINI_API_KEY` | Free tier / AI Studio key | Enables advisory plain-language explanations, takedown drafting, and opt-in 1:1 visual screening. All core scanning, vault encryption, and reporting continue if unset. |
 | `URLHAUS_AUTH_KEY` | Free (`auth.abuse.ch`) | Enables URLhaus malicious URL & domain lookup. Marked unavailable honestly if unset. |
 | `GITHUB_TOKEN` | Free GitHub PAT | Raises GitHub REST search quota from 10 req/min to 30 req/min. Works unauthenticated when unset. |
-| `NVD_API_KEY` | Free NIST NVD key | Raises NVD CVE v2.0 rate limit from 5 req/30s to 50 req/30s. Works unauthenticated when unset. |
 
 The following free OSINT providers require **no API key**:
 - **HIBP Pwned Passwords Range API** (k-anonymity SHA-1 5-char prefix)
 - **crt.sh Certificate Transparency**
 - **IANA RDAP & Cloudflare DNS-over-HTTPS** (SPF / DMARC / DNS)
-- **CISA Known Exploited Vulnerabilities (KEV)**
 - **Gravatar Profile Hash**, **StopForumSpam**, **Hacker News (Algolia)**, **Wikipedia REST**
 
 ### Optional External / Paid Integrations (Disabled by Default)

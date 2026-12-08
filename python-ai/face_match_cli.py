@@ -1,7 +1,7 @@
 import json
 import sys
 
-from face_matcher import compare_faces, compare_face_sequence
+from face_matcher import compare_faces, compare_face_sequence, compare_vault_photo
 
 MAX_INPUT = 18_000_000
 
@@ -18,7 +18,12 @@ def main():
             raise ValueError("missing enrolled image")
 
         cameras = payload.get("cameras")
-        if cameras is not None:
+        if payload.get("mode") == "vault":
+            photo = payload.get("photo")
+            if not isinstance(photo, str) or not photo:
+                raise ValueError("missing vault photo")
+            result = compare_vault_photo(enrolled, photo)
+        elif cameras is not None:
             if (
                 not isinstance(cameras, list)
                 or len(cameras) != 3

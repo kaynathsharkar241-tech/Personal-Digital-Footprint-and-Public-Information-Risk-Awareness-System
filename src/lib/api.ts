@@ -21,9 +21,6 @@ export function setSessionToken(token: string | null) {
   sessionToken = token;
 }
 
-export function getSessionToken(): string | null {
-  return sessionToken;
-}
 
 export async function apiRequest<T>(
   url: string,

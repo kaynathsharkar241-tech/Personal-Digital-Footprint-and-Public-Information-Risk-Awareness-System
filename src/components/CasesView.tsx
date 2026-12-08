@@ -535,7 +535,7 @@ export const CasesView: React.FC<CasesViewProps> = ({
           ) : (
             <div className="space-y-6">
               <div className="flex flex-wrap items-start justify-between gap-4 border-b border-slate-100 dark:border-slate-800 pb-4">
-                <div>
+                <div className="min-w-0 flex-1 basis-64">
                   <div className="text-xs text-slate-500">
                     Case #{detail.caseItem.id} · {detail.caseItem.category} · Opened{' '}
                     <span className="font-mono tabular-nums">
@@ -551,7 +551,7 @@ export const CasesView: React.FC<CasesViewProps> = ({
                       </>
                     )}
                   </div>
-                  <h3 className="text-lg font-bold text-slate-900 dark:text-slate-100 mt-1">
+                  <h3 className="text-lg font-bold text-slate-900 dark:text-slate-100 mt-1 break-words">
                     {detail.caseItem.title}
                   </h3>
                   {detail.caseItem.url && (
@@ -559,14 +559,14 @@ export const CasesView: React.FC<CasesViewProps> = ({
                       href={detail.caseItem.url}
                       target="_blank"
                       rel="noopener noreferrer"
-                      className="inline-flex items-center gap-1 text-xs font-mono text-[#15395A] dark:text-sky-400 hover:underline mt-1"
+                      className="inline-flex items-center gap-1 max-w-full break-all text-xs font-mono text-[#15395A] dark:text-sky-400 hover:underline mt-1"
                     >
                       {detail.caseItem.url}
                       <ExternalLink className="w-3 h-3" />
                     </a>
                   )}
                 </div>
-                <div className="flex flex-wrap items-center gap-2 shrink-0">
+                <div className="flex flex-wrap items-center gap-2 min-w-0">
                   <button
                     type="button"
                     onClick={handleDownloadCasePdf}

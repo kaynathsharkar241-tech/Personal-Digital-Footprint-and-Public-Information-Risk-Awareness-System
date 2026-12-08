@@ -8,9 +8,7 @@ import {
 } from './identityOsint.ts';
 import {
   braveSearchProvider,
-  cisaKevProvider,
   hnAlgoliaProvider,
-  nvdProvider,
   wikipediaProvider,
 } from './threatWebOsint.ts';
 import type { NormalizedFinding, OsintProvider, ProviderResult, ScanContext } from './types.ts';
@@ -32,8 +30,6 @@ export const OSINT_PROVIDERS: OsintProvider[] = [
   stopForumSpamProvider,
   crtshProvider,
   rdapDnsProvider,
-  nvdProvider,
-  cisaKevProvider,
   hnAlgoliaProvider,
   wikipediaProvider,
   urlhausProvider,
@@ -149,16 +145,7 @@ export async function runOsintScan(ctx: ScanContext): Promise<{
     const res = settled[i];
     if (res.status === 'fulfilled') {
       providerResults.push(res.value);
-      // General cybersecurity intelligence is retained in
-      // provider results but excluded from personal exposures.
-      const contextualProviders = new Set([
-        'nvd_cve',
-        'cisa_kev'
-      ]);
-
-      if (!contextualProviders.has(p.id)) {
-        groups.push({ providerId: p.id, providerName: p.name, findings: res.value.findings });
-      }
+      groups.push({ providerId: p.id, providerName: p.name, findings: res.value.findings });
     } else {
       providerResults.push({
         providerId: p.id,

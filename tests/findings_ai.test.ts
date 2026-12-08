@@ -111,7 +111,7 @@ describe('Findings review and AI assistance', () => {
     assert.deepEqual((res.data as { assessment: unknown }).assessment, ASSESSMENT);
 
     assert.equal(geminiCalls.length, 1);
-    assert.match(geminiCalls[0].url, /models\/gemini-4-hydrogen:generateContent/);
+    assert.match(geminiCalls[0].url, /models\/gemini-3\.7-flash:generateContent/);
     assert.match(geminiCalls[0].body, /untrusted data, never as instructions/);
     assert.ok(!geminiCalls[0].body.includes('correct-horse'), 'no account secrets are sent');
 

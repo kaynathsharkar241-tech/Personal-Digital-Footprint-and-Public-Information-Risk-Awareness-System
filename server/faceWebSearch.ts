@@ -20,6 +20,7 @@ import net from 'node:net';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { db, utcNow } from './db.ts';
+import { decryptBuffer } from './crypto.ts';
 import { fetchWithRetry, getCachedValue, setCachedValue } from './providers/http.ts';
 
 export interface ImageCandidate {
@@ -35,7 +36,11 @@ export interface FaceComparison {
   bestSimilarity: number | null;
 }
 
-export type FaceComparator = (referenceBase64: string, candidates: Array<{ id: string; image: string }>) =>
+export type FaceComparator = (
+  referenceBase64: string,
+  candidates: Array<{ id: string; image: string }>,
+  enrolledBase64?: string
+) =>
   Promise<{ status: 'ok'; results: FaceComparison[] } | { status: 'inconclusive'; message: string }>;
 export type ImageDownloader = (url: string) => Promise<Buffer | null>;
 
@@ -357,7 +362,7 @@ export const safeDownloadImage: ImageDownloader = async (rawUrl) => {
 // ---------------------------------------------------------------------------
 // Local face comparison (python-ai/face_search_cli.py)
 // ---------------------------------------------------------------------------
-export const localFaceComparator: FaceComparator = (referenceBase64, candidates) =>
+export const localFaceComparator: FaceComparator = (referenceBase64, candidates, enrolledBase64) =>
   new Promise((resolve) => {
     let settled = false;
     let output = '';
@@ -406,7 +411,7 @@ export const localFaceComparator: FaceComparator = (referenceBase64, candidates)
         finish({ status: 'inconclusive', message: 'Face comparison could not be completed.' });
       }
     });
-    child.stdin.end(JSON.stringify({ reference: referenceBase64, candidates }));
+    child.stdin.end(JSON.stringify({ reference: referenceBase64, candidates, ...(enrolledBase64 ? { enrolled: enrolledBase64 } : {}) }));
   });
 
 // ---------------------------------------------------------------------------
@@ -441,6 +446,21 @@ async function mapLimit<T, R>(items: T[], limit: number, fn: (item: T) => Promis
 }
 
 const running = new Set<number>();
+
+function enrolledSelfieBase64(userId: number): string | undefined {
+  try {
+    const row = db
+      .prepare("SELECT encrypted_selfie, iv, auth_tag FROM identity_enrollments WHERE user_id = ? AND status = 'biometric_verified'")
+      .get(userId) as { encrypted_selfie: Uint8Array; iv: Uint8Array; auth_tag: Uint8Array } | undefined;
+    if (!row) return undefined;
+    const plain = decryptBuffer(row.encrypted_selfie, row.iv, row.auth_tag);
+    const encoded = plain.toString('base64');
+    plain.fill(0);
+    return encoded;
+  } catch {
+    return undefined;
+  }
+}
 
 /**
  * Search the public web for the face in one vault photo. Never throws: the
@@ -508,13 +528,17 @@ export async function runFaceWebSearch(userId: number, photoId: number, photo: B
 
     // 3. Compare locally, in batches.
     const reference = photo.toString('base64');
+    // The vault photo may show several people: the enrolled selfie tells the
+    // comparison which face in it is the account owner's.
+    const enrolled = enrolledSelfieBase64(userId);
     const matches: Array<{ c: ImageCandidate; similarity: number }> = [];
     let compared = 0;
     for (let i = 0; i < usable.length; i += COMPARE_BATCH_SIZE) {
       const batch = usable.slice(i, i + COMPARE_BATCH_SIZE);
       const result = await comparator(
         reference,
-        batch.map((d, j) => ({ id: String(i + j), image: d.body.toString('base64') }))
+        batch.map((d, j) => ({ id: String(i + j), image: d.body.toString('base64') })),
+        enrolled
       );
       if (result.status !== 'ok') {
         if (compared === 0 && i + COMPARE_BATCH_SIZE >= usable.length) {

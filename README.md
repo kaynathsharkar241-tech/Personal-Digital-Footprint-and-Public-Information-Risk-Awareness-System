@@ -36,7 +36,7 @@ Live findings are accepted only from external providers. No demo provider, synth
 - Public Image Discovery through Google Programmable Search Images, gated by verified email, local biometric enrollment, saved identifier authorization, explicit per-search consent, and per-account rate limits. This is text-based image search, not reverse-image facial recognition.
 - Tavily public-web search.
 - Google Programmable Search (optional API key + Search Engine ID).
-- Existing GitHub, Gravatar, StopForumSpam, crt.sh, RDAP/DNS, NVD, CISA KEV, Hacker News, Wikipedia, URLhaus, Brave and HIBP integrations.
+- Existing GitHub, Gravatar, StopForumSpam, crt.sh, RDAP/DNS, Hacker News, Wikipedia, URLhaus, Brave and HIBP integrations.
 - XposedOrNot public breach lookup (no API key; subject to service availability).
 - Seven-question weighted digital-footprint assessment.
 - Six practical digital-safety response guides.

@@ -8,6 +8,12 @@ function getAiClient(): GoogleGenAI {
   return new GoogleGenAI({ apiKey });
 }
 
+// Model can be changed on Render without a code change (GEMINI_MODEL).
+const DEFAULT_GEMINI_MODEL = 'gemini-3.7-flash';
+function geminiModel(): string {
+  return process.env.GEMINI_MODEL?.trim() || DEFAULT_GEMINI_MODEL;
+}
+
 export class GeminiConfigError extends Error {
   statusCode: number;
   constructor(message: string, statusCode = 503) {
@@ -34,6 +40,7 @@ export function extractGeminiError(err: unknown): { status: number; message: str
     };
   }
   if (msg.includes('404') || msg.includes('NOT_FOUND')) {
+    console.error('[gemini] Model not found:', geminiModel(), msg.slice(0, 300));
     return {
       status: 404,
       message: 'Requested Gemini model was not found or is unavailable for the current API key.',
@@ -73,7 +80,7 @@ export async function assessSingleFinding(finding: FindingInput) {
   ].join('\n');
 
   const response = await ai.models.generateContent({
-    model: 'gemini-4-hydrogen',
+    model: geminiModel(),
     contents: prompt,
     config: {
       systemInstruction:
@@ -127,7 +134,7 @@ export async function generateExposureOverview(params: {
   }));
 
   const response = await ai.models.generateContent({
-    model: 'gemini-4-hydrogen',
+    model: geminiModel(),
     contents: JSON.stringify({
       questionnaireCompleted: params.exposureScore !== null,
       questionnaireExposureScore: params.exposureScore,
@@ -162,7 +169,7 @@ export async function draftCaseResponse(caseItem: {
 }) {
   const ai = getAiClient();
   const response = await ai.models.generateContent({
-    model: 'gemini-4-hydrogen',
+    model: geminiModel(),
     contents: `Draft a factual, calm removal/escalation notice and evidence checklist for this privacy case:\nTitle: ${caseItem.title.slice(0, 150)}\nCategory: ${caseItem.category}\nURL: ${caseItem.url.slice(0, 300)}\nDescription: ${caseItem.description.slice(0, 1000)}`,
     config: {
       systemInstruction:
@@ -190,7 +197,7 @@ export async function screenFaceSimilarityWithAI(
 ) {
   const ai = getAiClient();
   const response = await ai.models.generateContent({
-    model: 'gemini-4-hydrogen',
+    model: geminiModel(),
     contents: {
       parts: [
         { inlineData: { data: referenceBase64, mimeType: referenceMime } },
