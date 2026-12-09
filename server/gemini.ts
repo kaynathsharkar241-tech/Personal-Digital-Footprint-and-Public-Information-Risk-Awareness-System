@@ -21,7 +21,7 @@ function geminiModel(): string {
 // block for these regions. When GROQ_API_KEY is set, Groq is used.
 // ---------------------------------------------------------------------------
 const GROQ_URL = 'https://api.groq.com/openai/v1/chat/completions';
-const DEFAULT_GROQ_MODEL = 'llama-3.3-70b-versatile';
+const DEFAULT_GROQ_MODEL = 'openai/gpt-oss-120b';
 
 function groqKey(): string | undefined {
   const key = process.env.GROQ_API_KEY?.trim();
