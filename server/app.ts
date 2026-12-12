@@ -27,6 +27,7 @@ import {
   type RegistrationResponseJSON,
 } from '@simplewebauthn/server';
 import { db, utcNow } from './db.ts';
+import { isCloudCopyCurrent, syncNow } from './cloudSync.ts';
 import { buildImageSearchQuery, normalizeIdentityAsset } from './identityManager.ts';
 import {
   decryptBuffer,
@@ -348,13 +349,23 @@ async function reverifyUserPhotos(userId: number): Promise<void> {
       | { encrypted_selfie: Uint8Array; iv: Uint8Array; auth_tag: Uint8Array; status: string }
       | undefined;
     if (!enrolled || enrolled.status !== 'biometric_verified') return;
+    // At most one automatic attempt per photo per day.
+    const retryBefore = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString().replace(/\.\d{3}Z$/, 'Z');
     const photos = db
       .prepare(
-        "SELECT id, encrypted_image, iv, auth_tag FROM monitoring_photos WHERE user_id = ? AND status = 'inconclusive'"
+        `SELECT id, encrypted_image, iv, auth_tag FROM monitoring_photos
+         WHERE user_id = ? AND status = 'inconclusive' AND (matched_at IS NULL OR matched_at < ?)`
       )
-      .all(userId) as Array<{ id: number; encrypted_image: Uint8Array; iv: Uint8Array; auth_tag: Uint8Array }>;
+      .all(userId, retryBefore) as Array<{ id: number; encrypted_image: Uint8Array; iv: Uint8Array; auth_tag: Uint8Array }>;
     for (const photo of photos) {
       try {
+        // Record the attempt and store it in Turso BEFORE starting the face
+        // engine. If the engine runs the server out of memory, the restored
+        // database then shows the attempt and it is not repeated on every restart.
+        db.prepare('UPDATE monitoring_photos SET matched_at = ? WHERE id = ? AND user_id = ?').run(utcNow(), photo.id, userId);
+        await syncNow();
+        if (!isCloudCopyCurrent()) await syncNow();
+        if (!isCloudCopyCurrent()) return;
         const plain = decryptBuffer(photo.encrypted_image, photo.iv, photo.auth_tag);
         const result = await localPhotoMatch(enrolled, plain);
         const now = utcNow();
@@ -3681,14 +3692,20 @@ try {
   // Photos left inconclusive (e.g. uploaded before biometric verification) are
   // re-verified automatically in the background for already verified accounts.
   if (process.env.DISABLE_PHOTO_REVERIFY !== 'true') {
-    const verifiedUsers = db
-      .prepare(
-        `SELECT DISTINCT e.user_id FROM identity_enrollments e
-         JOIN monitoring_photos p ON p.user_id = e.user_id
-         WHERE e.status = 'biometric_verified' AND p.status = 'inconclusive'`
-      )
-      .all() as Array<{ user_id: number }>;
-    for (const row of verifiedUsers) void reverifyUserPhotos(row.user_id);
+    // Started 2 minutes after boot, one user at a time, so the Python face
+    // engine never runs while the server is still starting up.
+    setTimeout(() => {
+      void (async () => {
+        const verifiedUsers = db
+          .prepare(
+            `SELECT DISTINCT e.user_id FROM identity_enrollments e
+             JOIN monitoring_photos p ON p.user_id = e.user_id
+             WHERE e.status = 'biometric_verified' AND p.status = 'inconclusive'`
+          )
+          .all() as Array<{ user_id: number }>;
+        for (const row of verifiedUsers) await reverifyUserPhotos(row.user_id);
+      })().catch(() => {});
+    }, 2 * 60 * 1000).unref();
   }
 
   // Unknown API paths must not fall through to the SPA index.html fallback,
