@@ -4,6 +4,7 @@ import { getProviderCatalog, runOsintScan } from './providers/registry.ts';
 import { computePriority } from './scanner.ts';
 import { assessSingleFinding } from './gemini.ts';
 import { isAutomaticAssessmentEnabled } from './autoAssessmentPolicy.ts';
+import { syncNow } from './cloudSync.ts';
 
 const FREQUENCY_MS: Record<string, number> = {
   daily: 24 * 60 * 60 * 1000,
@@ -346,6 +347,12 @@ export async function runDueScheduledScansOnce(nowMs = Date.now()): Promise<{
 
     for (const candidate of candidates) {
       if (!isMonitorDue(candidate, nowMs)) continue;
+      // Claim the run BEFORE scanning and store the claim in Turso. If the
+      // scan crashes the server (e.g. out of memory), the restored database
+      // then shows it as already attempted instead of re-running it on every
+      // restart, which caused a restart loop.
+      db.prepare('UPDATE monitors SET last_scheduled_scan_at = ? WHERE user_id = ?').run(utcNow(), candidate.user_id);
+      await syncNow();
       try {
         const res = await executeScanForUser(
           candidate.user_id,

@@ -5,12 +5,16 @@ import {
   ProviderRateLimitError,
   fetchWithRetry,
   getCachedValue,
+  readJsonLimited,
   isConsumerEmailDomain,
   normalizeDomain,
   recordProviderTelemetry,
   setCachedValue,
 } from './http.ts';
 import type { NormalizedFinding, OsintProvider, ProviderResult, ScanContext } from './types.ts';
+
+// Certificate Transparency answers for big domains can be hundreds of MB.
+const CT_MAX_RESPONSE_BYTES = 8 * 1024 * 1024;
 
 function getTargetDomains(ctx: ScanContext): string[] {
   const domains = new Set<string>();
@@ -96,12 +100,12 @@ export const crtshProvider: OsintProvider = {
               maxRetries: 1,
             });
             if (response.ok) {
-              const rows = (await response.json()) as Array<{
+              const rows = await readJsonLimited<Array<{
                 name_value?: string;
                 common_name?: string;
                 issuer_name?: string;
                 entry_timestamp?: string;
-              }>;
+              }>>(response, CT_MAX_RESPONSE_BYTES);
               const subs = new Set<string>();
               for (const r of rows) {
                 for (const name of String(r.name_value || r.common_name || '').split('\n')) {
@@ -136,10 +140,10 @@ export const crtshProvider: OsintProvider = {
             if (!csRes.ok) {
               throw new Error(`CT log lookup failed (HTTP ${csRes.status}).`);
             }
-            const rows = (await csRes.json()) as Array<{
+            const rows = await readJsonLimited<Array<{
               dns_names?: string[];
               not_before?: string;
-            }>;
+            }>>(csRes, CT_MAX_RESPONSE_BYTES);
             const subs = new Set<string>();
             for (const r of rows) {
               for (const name of r.dns_names ?? []) {

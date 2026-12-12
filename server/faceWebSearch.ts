@@ -46,7 +46,9 @@ export type ImageDownloader = (url: string) => Promise<Buffer | null>;
 
 export const FACE_SEARCH_MAX_QUERIES = 2;
 export const FACE_SEARCH_MAX_CANDIDATES = 30;
-const COMPARE_BATCH_SIZE = 12;
+// Each candidate can be up to 4 MB; 12 per batch meant a ~65 MB JSON string
+// in Node plus the same again in Python. 4 keeps the peak small.
+const COMPARE_BATCH_SIZE = 4;
 const DOWNLOAD_CONCURRENCY = 4;
 const MAX_DOWNLOAD_BYTES = 4 * 1024 * 1024;
 const DOWNLOAD_TIMEOUT_MS = 10_000;

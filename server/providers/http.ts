@@ -170,6 +170,40 @@ export async function fetchWithRetry(
   throw lastErr ?? new Error(`Network failure contacting ${init.providerId}.`);
 }
 
+/**
+ * Reads a JSON response body, refusing bodies larger than maxBytes. Some free
+ * APIs (crt.sh, CertSpotter) return hundreds of MB for large domains; parsing
+ * that with response.json() exhausts the server's memory.
+ */
+export async function readJsonLimited<T>(response: Response, maxBytes: number): Promise<T> {
+  const declared = Number(response.headers.get('content-length') || 0);
+  if (declared > maxBytes) {
+    await response.body?.cancel().catch(() => {});
+    throw new ResponseTooLargeError(maxBytes);
+  }
+  const reader = response.body?.getReader();
+  if (!reader) return JSON.parse('null') as T;
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    size += value.byteLength;
+    if (size > maxBytes) {
+      await reader.cancel().catch(() => {});
+      throw new ResponseTooLargeError(maxBytes);
+    }
+    chunks.push(value);
+  }
+  return JSON.parse(Buffer.concat(chunks).toString('utf8')) as T;
+}
+
+export class ResponseTooLargeError extends Error {
+  constructor(maxBytes: number) {
+    super(`Response larger than ${Math.round(maxBytes / (1024 * 1024))} MB was skipped to protect server memory.`);
+  }
+}
+
 const CONSUMER_EMAIL_DOMAINS = new Set([
   'gmail.com',
   'googlemail.com',

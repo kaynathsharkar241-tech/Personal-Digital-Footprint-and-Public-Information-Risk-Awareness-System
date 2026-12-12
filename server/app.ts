@@ -17,7 +17,6 @@ import type http from 'node:http';
 import path from 'node:path';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import dotenv from 'dotenv';
-import { createServer as createViteServer } from 'vite';
 import {
   generateAuthenticationOptions,
   generateRegistrationOptions,
@@ -3702,6 +3701,9 @@ try {
   if (!options?.skipVite) {
     if (!isProd) {
       const hmrDisabled = process.env.DISABLE_HMR === 'true';
+      // Vite is a large dev-only dependency: load it only in development so
+      // production does not pay its memory cost.
+      const { createServer: createViteServer } = await import('vite');
       const vite = await createViteServer({
         server: {
           middlewareMode: true,

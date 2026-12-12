@@ -42,6 +42,7 @@ RUN npm run build \
 ENV NODE_ENV=production \
     FACE_PYTHON_PATH=/usr/local/bin/python \
     PYTHONUNBUFFERED=1 \
+    NODE_OPTIONS=--max-old-space-size=320 \
     PORT=10000 \
     HOME=/home/app
 

@@ -25,6 +25,9 @@ import { decryptBuffer, encryptBuffer } from './crypto.ts';
 
 const CHUNK_BYTES = 256 * 1024;
 const CHUNKS_PER_REQUEST = 4;
+// Uploads send one chunk per request: smaller requests use less memory and
+// are less likely to be cut off by the network.
+const UPLOAD_CHUNKS_PER_REQUEST = 1;
 export const DEFAULT_SYNC_INTERVAL_MS = 60_000;
 
 type FetchLike = typeof fetch;
@@ -225,9 +228,9 @@ export async function uploadSnapshot(options: {
 
     const client = new TursoClient(config, options.fetchImpl);
     await client.execute(SCHEMA);
-    for (let start = 0; start < chunks.length; start += CHUNKS_PER_REQUEST) {
+    for (let start = 0; start < chunks.length; start += UPLOAD_CHUNKS_PER_REQUEST) {
       await client.execute(
-        chunks.slice(start, start + CHUNKS_PER_REQUEST).map((data, j) => ({
+        chunks.slice(start, start + UPLOAD_CHUNKS_PER_REQUEST).map((data, j) => ({
           sql: 'INSERT OR REPLACE INTO pm_snapshot_chunks (generation, idx, data) VALUES (?, ?, ?)',
           args: [generation, start + j, data],
         }))
@@ -277,7 +280,9 @@ export function syncNow(): Promise<void> {
       console.log(`[cloud-sync] Stored database copy in Turso (${r.bytes} bytes, ${r.chunks} chunk(s)).`);
     })
     .catch((error) => {
-      console.error('[cloud-sync] Upload failed:', error instanceof Error ? error.message : error);
+      // "fetch failed" hides the real network error in error.cause.
+      const cause = error instanceof Error && error.cause ? ` (cause: ${String((error.cause as Error).message ?? error.cause)})` : '';
+      console.error('[cloud-sync] Upload failed:', (error instanceof Error ? error.message : String(error)) + cause);
     })
     .finally(() => {
       inFlight = null;
