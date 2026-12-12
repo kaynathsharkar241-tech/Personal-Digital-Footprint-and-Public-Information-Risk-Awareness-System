@@ -90,23 +90,37 @@ export class TursoClient {
 
   /** Runs the statements in one request and returns each statement's rows. */
   async execute(statements: Statement[]): Promise<Cell[][][]> {
-    const response = await this.fetchImpl(`${this.config.url}/v2/pipeline`, {
-      method: 'POST',
-      headers: { Authorization: `Bearer ${this.config.token}`, 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        requests: [
-          ...statements.map((s) => ({ type: 'execute', stmt: { sql: s.sql, args: (s.args ?? []).map(encodeArg) } })),
-          { type: 'close' },
-        ],
-      }),
-      signal: AbortSignal.timeout(60_000),
+    const body = JSON.stringify({
+      requests: [
+        ...statements.map((s) => ({ type: 'execute', stmt: { sql: s.sql, args: (s.args ?? []).map(encodeArg) } })),
+        { type: 'close' },
+      ],
     });
+    // Turso closes idle keep-alive connections; Node's fetch then fails a
+    // POST with "fetch failed (other side closed)" instead of retrying it.
+    // Every statement we send is safe to repeat, so retry network errors.
+    let response: Response | undefined;
+    for (let attempt = 0; ; attempt++) {
+      try {
+        response = await this.fetchImpl(`${this.config.url}/v2/pipeline`, {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${this.config.token}`, 'Content-Type': 'application/json' },
+          body,
+          signal: AbortSignal.timeout(60_000),
+        });
+        break;
+      } catch (error) {
+        const isNetworkError = error instanceof TypeError;
+        if (!isNetworkError || attempt >= 3) throw error;
+        await new Promise((resolve) => setTimeout(resolve, 300 * (attempt + 1)));
+      }
+    }
     if (response.status === 401 || response.status === 403) {
       throw new Error(`Turso rejected the auth token (HTTP ${response.status}). Check TURSO_AUTH_TOKEN.`);
     }
     if (!response.ok) throw new Error(`Turso returned HTTP ${response.status}.`);
-    const body = (await response.json()) as { results?: Array<{ type?: string; error?: { message?: string }; response?: { result?: { rows?: unknown[][] } } }> };
-    const results = body.results ?? [];
+    const payload = (await response.json()) as { results?: Array<{ type?: string; error?: { message?: string }; response?: { result?: { rows?: unknown[][] } } }> };
+    const results = payload.results ?? [];
     return statements.map((_, i) => {
       const r = results[i];
       if (!r || r.type !== 'ok') throw new Error(`Turso statement failed: ${r?.error?.message ?? 'no result'}`);
@@ -265,6 +279,15 @@ let syncDb: DatabaseSync | null = null;
 function totalChanges(db: DatabaseSync): number {
   const row = db.prepare('SELECT total_changes() AS n').get() as { n: number | bigint } | undefined;
   return Number(row?.n ?? 0);
+}
+
+/**
+ * True when Turso is not used, or when the copy in Turso includes every change
+ * made so far. Used to avoid work that must survive a restart while uploads fail.
+ */
+export function isCloudCopyCurrent(): boolean {
+  if (!syncDb || !getTursoConfig()) return true;
+  return totalChanges(syncDb) === syncedChanges;
 }
 
 /** Uploads a copy if anything changed since the last upload. Never throws. */

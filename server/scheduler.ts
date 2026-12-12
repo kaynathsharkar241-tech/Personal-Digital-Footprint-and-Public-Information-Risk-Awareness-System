@@ -4,7 +4,7 @@ import { getProviderCatalog, runOsintScan } from './providers/registry.ts';
 import { computePriority } from './scanner.ts';
 import { assessSingleFinding } from './gemini.ts';
 import { isAutomaticAssessmentEnabled } from './autoAssessmentPolicy.ts';
-import { syncNow } from './cloudSync.ts';
+import { isCloudCopyCurrent, syncNow } from './cloudSync.ts';
 
 const FREQUENCY_MS: Record<string, number> = {
   daily: 24 * 60 * 60 * 1000,
@@ -353,6 +353,13 @@ export async function runDueScheduledScansOnce(nowMs = Date.now()): Promise<{
       // restart, which caused a restart loop.
       db.prepare('UPDATE monitors SET last_scheduled_scan_at = ? WHERE user_id = ?').run(utcNow(), candidate.user_id);
       await syncNow();
+      if (!isCloudCopyCurrent()) await syncNow(); // an older upload may have been in progress
+      if (!isCloudCopyCurrent()) {
+        // Without a stored claim, a crash during the scan would restore the old
+        // database and run the same scan again on every restart.
+        console.warn('[scheduler] Skipping scheduled scans: the database copy could not be stored in Turso.');
+        break;
+      }
       try {
         const res = await executeScanForUser(
           candidate.user_id,

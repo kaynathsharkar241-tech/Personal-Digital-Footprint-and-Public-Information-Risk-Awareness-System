@@ -51,6 +51,13 @@ async function startServer() {
     const displayHost = HOST === '0.0.0.0' ? '0.0.0.0' : HOST;
     console.log(`Privacy Monitor running at http://${displayHost}:${PORT}`);
     startScheduler();
+    // Logs memory use when it gets high, to show what runs out of memory.
+    setInterval(() => {
+      const m = process.memoryUsage();
+      if (m.rss > 300 * 1024 * 1024) {
+        console.warn(`[mem] rss=${Math.round(m.rss / 1048576)}MB heap=${Math.round(m.heapUsed / 1048576)}MB external=${Math.round(m.external / 1048576)}MB`);
+      }
+    }, 10_000).unref();
     if (startCloudSync(db)) {
       console.log('[cloud-sync] Turso storage is on: changes are copied about once a minute and on shutdown.');
     }
